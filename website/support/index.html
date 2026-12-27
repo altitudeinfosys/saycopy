@@ -254,20 +254,147 @@
                 quickly.
               </p>
             </details>
+            <details id="kept-recording">
+              <summary>What does “Recording kept on this device” mean?</summary>
+              <p>
+                Updated SayCopy builds no longer delete a recording when it could not be
+                transcribed. The recording stays on your phone and SayCopy shows
+                <strong>Recording kept on this device</strong> with what it knows about the
+                attempt:
+              </p>
+              <ul>
+                <li>
+                  <strong>Nothing was sent to OpenRouter.</strong> For example, the token was
+                  missing, or recording stopped because you changed tabs or left the app. Tap
+                  <strong>Try again</strong> or <strong>Transcribe recording</strong>.
+                </li>
+                <li>
+                  <strong>OpenRouter did not process this recording.</strong> OpenRouter refused the
+                  request, for example because credits are required. Fix the cause, then tap
+                  <strong>Try again</strong>.
+                </li>
+                <li>
+                  <strong>SayCopy cannot confirm whether OpenRouter processed this
+                  recording.</strong> The connection dropped, the request timed out, or the server
+                  returned an error after the recording was sent. Tap <strong>Send again</strong>
+                  only if you accept that sending it again may be charged a second time.
+                </li>
+              </ul>
+              <p>
+                Tap <strong>Discard recording</strong> to delete it immediately. SayCopy keeps one
+                recording at a time, on the tab where you made it, so send or discard it before
+                recording again on either tab. A kept recording is stored only on this device and
+                is deleted when it is transcribed or discarded, or automatically after 24 hours.
+              </p>
+              <p>
+                The 24 hours are counted from when the recording was first kept. SayCopy removes an
+                expired recording while the app is open, and whenever you open SayCopy or return to
+                it. SayCopy does not run in the background, so a recording that expires while the
+                app is closed is removed the next time you open it.
+              </p>
+              <p>
+                While a kept recording is being sent, the send and
+                <strong>Discard recording</strong> buttons are unavailable until that request
+                finishes, so the same recording cannot be sent twice at once.
+              </p>
+            </details>
+            <details>
+              <summary>What if SayCopy closes while my recording is being sent?</summary>
+              <p>
+                Updated SayCopy builds store the recording on your device before sending it. If the
+                app closes or the phone restarts during the request, the next time you open SayCopy
+                it shows <strong>Recording kept on this device</strong> and says it cannot confirm
+                whether OpenRouter processed the recording. Tap <strong>Send again</strong> only if
+                you accept that it may be charged a second time, or tap
+                <strong>Discard recording</strong>.
+              </p>
+            </details>
+            <details>
+              <summary>What does “could not be saved to history” mean?</summary>
+              <p>
+                The message <strong>Your transcription is ready, but it could not be saved to
+                history. Copy it before you leave this screen.</strong> means OpenRouter finished
+                the transcription but your phone could not store it, for example because storage is
+                full. The text is shown so you can copy or share it, and the recording is deleted
+                because sending it again would only be charged again. It will not appear in
+                History, so copy it before you close SayCopy.
+              </p>
+            </details>
+            <details>
+              <summary>What does “Could not get the recording ready to send” mean?</summary>
+              <p>
+                Before SayCopy sends a recording, it stores the recording on your phone and marks
+                it as possibly sent, so that a dropped connection or a closed app cannot lose it or
+                hide a charge. If your phone cannot write that mark, SayCopy does not send
+                anything: <strong>Nothing was sent to OpenRouter.</strong> The recording is kept
+                and shown under <strong>Recording kept on this device</strong>. Check that your
+                phone has free storage, then tap <strong>Try again</strong>. If SayCopy closes
+                before you do, the recording may be deleted instead of being offered again.
+              </p>
+            </details>
+            <details>
+              <summary>What does “Could not store the recording on this device” mean?</summary>
+              <p>
+                The full message is <strong>Could not store the recording on this device, so
+                nothing was sent to OpenRouter. Check that your phone has free storage, then record
+                again.</strong> SayCopy could not put the recording in its private storage, so it
+                did not send it and you were not charged. Because a recording that is not in that
+                storage could not be deleted automatically after 24 hours, SayCopy deletes it right
+                away instead of keeping it. Free some storage and record again.
+              </p>
+            </details>
+            <details>
+              <summary>What happens if I change tabs or leave the app while recording?</summary>
+              <p>
+                Recording stops and the audio is kept on your device. Nothing is sent until you
+                return and tap <strong>Transcribe recording</strong>. <strong>Cancel
+                recording</strong> still deletes the recording right away.
+              </p>
+              <p>
+                A recording that was already sent keeps going when you change tabs, including one
+                you sent with <strong>Try again</strong> or <strong>Send again</strong>. On the
+                Transcribe tab, SayCopy saves the result to History and shows it when you come
+                back. On the Translate tab, the transcribed speech is added to the text box when
+                you come back, and tapping <strong>Clear text</strong> while speech is being
+                transcribed does not throw that speech away. In both cases the request is sent
+                once. If it fails while you are away, you will find
+                <strong>Recording kept on this device</strong> when you return.
+              </p>
+              <p>
+                A result that is waiting for you to come back is held in memory only; it is not
+                written to your phone's storage. If SayCopy closes before you return to the tab,
+                whether you close it or your phone closes it in the background, a Transcribe result
+                is still in History unless SayCopy told you it could not be saved. Speech waiting
+                for the Translate text box is lost, and its recording has already been deleted, so
+                you would need to record it again and it would be transcribed and charged again.
+                This matches the rest of the Translate tab: text in the text box is not stored
+                until you save a translation.
+              </p>
+            </details>
             <details>
               <summary>What happens if my connection drops while processing?</summary>
               <p>
-                SayCopy automatically retries brief network drops, OpenRouter rate limits, and
-                temporary server errors up to two more times. It does not retry an invalid key,
-                missing credits, or a request that timed out, so you see those errors right away.
+                Updated SayCopy builds keep the recording on your device and show
+                <strong>Recording kept on this device</strong>. SayCopy does not re-send a recording
+                on its own after a dropped connection, a time-out, or a server error, because
+                OpenRouter may already have processed it and sending it again may be charged a
+                second time. You decide: tap <strong>Send again</strong> or
+                <strong>Discard recording</strong>. The only automatic retry is after an OpenRouter
+                rate-limit response, up to two more times, because OpenRouter refused that request.
+                Earlier builds retried network drops and server errors automatically and deleted
+                the recording when processing failed.
               </p>
             </details>
             <details>
               <summary>Where are my recordings and history stored?</summary>
               <p>
                 Version 1 stores history on the current device. It does not sync between devices,
-                and deleting the app may remove that local history. Temporary recordings are sent
-                for processing and are not kept in SayCopy history.
+                and deleting the app may remove that local history. Recordings are sent for
+                processing and are not kept in SayCopy history. In updated builds, a recording is
+                held privately on the device while it is being sent, and one that could not be
+                transcribed is kept there, one at a time, until it is transcribed or discarded, or
+                for at most 24 hours. See
+                <a href="#kept-recording">Recording kept on this device</a>.
               </p>
             </details>
           </div>
@@ -294,7 +421,9 @@
           <h3>“OpenRouter token missing”</h3>
           <p>
             Follow the <a href="/setup">OpenRouter setup guide</a>, paste your key into SayCopy
-            Settings, and tap <strong>Save token</strong>.
+            Settings, and tap <strong>Save token</strong>. Updated SayCopy builds check for a saved
+            token before the microphone opens and show
+            <strong>Add your OpenRouter token in Settings before recording.</strong>
           </p>
 
           <h3>A request was rejected or payment is required</h3>
@@ -347,8 +476,10 @@
 
           <h3>A request timed out</h3>
           <p>
-            Check your internet connection and try a shorter recording. Model providers can also be
-            temporarily busy, so retrying after a moment may help.
+            Check your internet connection. Model providers can also be temporarily busy. Updated
+            SayCopy builds keep the recording, so you can tap <strong>Send again</strong> after a
+            moment instead of recording again. SayCopy cannot tell whether a timed-out request
+            reached OpenRouter, so sending it again may be charged a second time.
           </p>
         </section>
 

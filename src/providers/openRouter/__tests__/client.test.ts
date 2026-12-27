@@ -373,10 +373,10 @@ describe('OpenRouter client', () => {
       });
     }
 
-    it('retries network, rate-limit, and server errors with backoff before succeeding', async () => {
+    it('retries a rate-limit refusal with backoff before succeeding', async () => {
       const fetchImpl = createSequencedFetch(
-        new TypeError('Network request failed'),
-        jsonResponse({}, 503),
+        jsonResponse({}, 429),
+        jsonResponse({}, 429),
         jsonResponse({ text: 'hello after retries' }),
       );
       const sleep = jest.fn(async () => undefined);
@@ -391,6 +391,65 @@ describe('OpenRouter client', () => {
       });
       expect(fetchImpl).toHaveBeenCalledTimes(3);
       expect(sleep.mock.calls).toEqual([[500], [1500]]);
+    });
+
+    it.each([
+      ['a dropped connection', new TypeError('Network request failed'), 'network_unavailable'],
+      ['HTTP 500', jsonResponse({}, 500), 'provider_unavailable'],
+      ['HTTP 502', jsonResponse({}, 502), 'provider_unavailable'],
+      ['HTTP 503', jsonResponse({}, 503), 'provider_unavailable'],
+      ['HTTP 504', jsonResponse({}, 504), 'provider_unavailable'],
+      ['HTTP 524', jsonResponse({}, 524), 'provider_unavailable'],
+      ['an unreadable success response', jsonResponse({ unexpected: true }), 'malformed_response'],
+    ] as const)(
+      'never repeats a paid request on its own after %s',
+      async (_label, step, category) => {
+        const sleep = jest.fn(async () => undefined);
+
+        for (const request of ['transcription', 'chat'] as const) {
+          const fetchImpl = createSequencedFetch(step);
+          const client = createOpenRouterClient({
+            fetch: fetchImpl,
+            getToken: async () => 'sk-test-token',
+            sleep,
+          });
+          const result =
+            request === 'transcription'
+              ? client.requestTranscription(transcriptionRequest)
+              : client.requestChatCompletion(chatRequest);
+
+          await expect(result).rejects.toEqual(
+            expect.objectContaining({ category, delivery: 'uncertain' }),
+          );
+          expect(fetchImpl).toHaveBeenCalledTimes(1);
+        }
+
+        expect(sleep).not.toHaveBeenCalled();
+      },
+    );
+
+    it('marks a missing token as never sent and a refusal as rejected', async () => {
+      const unusedFetch = createSequencedFetch();
+      const withoutToken = createOpenRouterClient({
+        fetch: unusedFetch,
+        getToken: async () => null,
+      });
+
+      await expect(withoutToken.requestTranscription(transcriptionRequest)).rejects.toEqual(
+        expect.objectContaining({ category: 'missing_token', delivery: 'not_sent' }),
+      );
+      expect(unusedFetch).not.toHaveBeenCalled();
+
+      const refusedFetch = createSequencedFetch(jsonResponse({}, 402));
+      const refused = createOpenRouterClient({
+        fetch: refusedFetch,
+        getToken: async () => 'sk-test-token',
+      });
+
+      await expect(refused.requestTranscription(transcriptionRequest)).rejects.toEqual(
+        expect.objectContaining({ category: 'payment_required', delivery: 'rejected' }),
+      );
+      expect(refusedFetch).toHaveBeenCalledTimes(1);
     });
 
     it('gives up after two retries and reports the last transient error', async () => {

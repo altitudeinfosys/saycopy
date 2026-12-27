@@ -1,5 +1,9 @@
 import * as SecureStore from 'expo-secure-store';
 
+import {
+  createPendingRecordingStore,
+  type PendingRecordingStore,
+} from '../audio/pendingRecordingStore';
 import { createSettingsRepository, type SettingsRepository } from '../storage/settingsRepository';
 import {
   createSecureTokenStore,
@@ -15,6 +19,10 @@ import type { LocalSqliteDatabase } from '../storage/sqlite/schema';
 import { runTranscriptionFlow, type RunTranscriptionFlowInput } from '../flows/transcriptionFlow';
 import { runTranslationFlow, type RunTranslationFlowInput } from '../flows/translationFlow';
 import { cleanupTemporaryAudio } from '../flows/temporaryAudioCleanup';
+import {
+  isStaleOpenRouterOperationError,
+  StaleOpenRouterOperationError,
+} from '../flows/staleOperation';
 import type {
   FlowAudioInput,
   FlowHistoryRepository,
@@ -25,6 +33,7 @@ import type {
   TranslationProvider,
 } from '../flows/types';
 import type { LanguageId } from '../domain/languages';
+import { createSpeechResultInbox, type SpeechResultInbox } from './speechResultInbox';
 import { createOpenRouterClient, type OpenRouterFetch } from '../providers/openRouter/client';
 import { createOpenRouterProvider } from '../providers/openRouter/provider';
 
@@ -55,44 +64,44 @@ export type TranslateProcessors = {
   ) => Promise<FlowTextResult>;
 };
 
+/** Answers whether a provider key is saved. The key itself never leaves the token store. */
+export type ProviderConfigurationCheck = () => Promise<boolean>;
+
 export type AppDependencies = {
   readonly historyRepository: HistoryRepository;
   readonly settingsRepository: SettingsRepository;
   readonly tokenStore: SecureTokenStore;
   readonly recordFlowProcessors: RecordFlowProcessors;
   readonly translateProcessors: TranslateProcessors;
+  readonly pendingRecordingStore: PendingRecordingStore;
+  readonly speechResultInbox: SpeechResultInbox;
+  readonly isProviderConfigured: ProviderConfigurationCheck;
 };
 
 export type CreateAppDependenciesOptions = {
   readonly createLocalDatabase?: () => LocalSqliteDatabase;
   readonly fetch?: OpenRouterFetch;
   readonly historyRepository?: HistoryRepository;
+  readonly pendingRecordingStore?: PendingRecordingStore;
   readonly secureStore?: SecureStoreLike;
   readonly settingsRepository?: SettingsRepository;
+  /**
+   * Flow-level deletion of recorded files. Leave it unset in the app: the recorder and the
+   * pending-recording store own recorded files, and a flow that deletes a failed recording
+   * leaves nothing to keep for a retry.
+   */
   readonly temporaryAudio?: TemporaryAudioCleanup;
 };
 
 type OpenRouterProviderDependencies = TranscriptionProvider & TranslationProvider;
 
-export class StaleOpenRouterOperationError extends Error {
-  readonly code = 'stale_openrouter_operation';
-
-  constructor() {
-    super('OpenRouter operation was cancelled.');
-    this.name = 'StaleOpenRouterOperationError';
-  }
-}
-
-export function isStaleOpenRouterOperationError(
-  error: unknown,
-): error is StaleOpenRouterOperationError {
-  return error instanceof StaleOpenRouterOperationError;
-}
+export { isStaleOpenRouterOperationError, StaleOpenRouterOperationError };
 
 export function createAppDependencies({
   createLocalDatabase = createExpoSqliteLocalDatabase,
   fetch = createGlobalOpenRouterFetch(),
   historyRepository: injectedHistoryRepository,
+  pendingRecordingStore = createPendingRecordingStore(),
   secureStore = SecureStore,
   settingsRepository: injectedSettingsRepository,
   temporaryAudio,
@@ -120,6 +129,9 @@ export function createAppDependencies({
       temporaryAudio,
     }),
     translateProcessors: createTranslateProcessors({ provider, temporaryAudio }),
+    pendingRecordingStore,
+    speechResultInbox: createSpeechResultInbox(),
+    isProviderConfigured: tokenStore.hasToken,
   };
 }
 

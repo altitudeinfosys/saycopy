@@ -9,6 +9,7 @@ import type {
   TemporaryAudioCleanup,
   TranscriptionProvider,
 } from './types';
+import { isStaleOpenRouterOperationError } from './staleOperation';
 import { cleanupTemporaryAudio } from './temporaryAudioCleanup';
 
 export type RunTranscriptionFlowInput = {
@@ -44,9 +45,30 @@ export type TranscriptionFlowCleanupFailedResult = {
   readonly historyItem: TranscribeHistoryItem;
 };
 
+/**
+ * The transcript exists and was paid for, but it could not be written to local history. It is
+ * handed back so it can be shown instead of being thrown away and transcribed a second time.
+ */
+export type TranscriptionFlowHistorySaveFailedResult = {
+  readonly status: 'history_save_failed';
+  readonly transcript: string;
+  readonly notice: {
+    readonly code: 'history_save_failed';
+    readonly message: string;
+  };
+  readonly historyItem?: undefined;
+};
+
 export type TranscriptionFlowResult =
   | TranscriptionFlowSuccessResult
-  | TranscriptionFlowCleanupFailedResult;
+  | TranscriptionFlowCleanupFailedResult
+  | TranscriptionFlowHistorySaveFailedResult;
+
+export const HISTORY_SAVE_FAILED_MESSAGE =
+  'Your transcription is ready, but it could not be saved to history. Copy it before you leave this screen.';
+
+export const HISTORY_SAVE_AND_CLEANUP_FAILED_MESSAGE =
+  'Light cleanup wasn’t completed and your original transcription could not be saved to history. Copy it before you leave this screen.';
 
 export async function runTranscriptionFlow(
   dependencies: TranscriptionFlowDependencies,
@@ -88,14 +110,36 @@ export async function runTranscriptionFlow(
       }
     }
 
-    const historyItem = (await dependencies.historyRepository.createHistoryItem({
-      mode: 'transcribe',
-      sourceType: 'voice',
-      sourceLanguageId: input.sourceLanguageId,
-      primaryText: visibleText,
-      modelPresetId: input.modelPresetId,
-      sttModelId: sttResult.modelId,
-    })) as TranscribeHistoryItem;
+    let historyItem: TranscribeHistoryItem;
+
+    try {
+      historyItem = (await dependencies.historyRepository.createHistoryItem({
+        mode: 'transcribe',
+        sourceType: 'voice',
+        sourceLanguageId: input.sourceLanguageId,
+        primaryText: visibleText,
+        modelPresetId: input.modelPresetId,
+        sttModelId: sttResult.modelId,
+      })) as TranscribeHistoryItem;
+    } catch (error) {
+      // A cancelled operation is not a storage failure; let the caller drop it as before.
+      if (isStaleOpenRouterOperationError(error)) {
+        throw error;
+      }
+
+      reportError(error, 'transcriptionFlow.createHistoryItem');
+
+      return {
+        status: 'history_save_failed',
+        transcript: visibleText,
+        notice: {
+          code: 'history_save_failed',
+          message: cleanupFailureNotice
+            ? HISTORY_SAVE_AND_CLEANUP_FAILED_MESSAGE
+            : HISTORY_SAVE_FAILED_MESSAGE,
+        },
+      };
+    }
 
     if (cleanupFailureNotice) {
       return {

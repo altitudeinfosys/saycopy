@@ -1,5 +1,5 @@
 import { reportError } from '../../observability/errorReporting';
-import { createAppError, isAppError, type AppErrorCategory } from '../../domain/errors';
+import { createAppError, isAppError } from '../../domain/errors';
 import {
   mapOpenRouterHttpError,
   mapOpenRouterMalformedResponseError,
@@ -38,7 +38,7 @@ export type OpenRouterClientOptions = {
   readonly timeoutMs?: number;
   /** Timeout for audio uploads, which carry up to several minutes of speech. */
   readonly transcriptionTimeoutMs?: number;
-  /** Delay before each retry of a transient failure; its length is the retry count. */
+  /** Delay before each retry of a rate-limit refusal; its length is the retry count. */
   readonly retryDelaysMs?: readonly number[];
   readonly sleep?: (delayMs: number) => Promise<void>;
 };
@@ -65,12 +65,6 @@ const DEFAULT_BASE_URL = 'https://openrouter.ai';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_TRANSCRIPTION_TIMEOUT_MS = 90_000;
 const DEFAULT_RETRY_DELAYS_MS = [500, 1_500] as const;
-// Timeouts are not retried: repeating a slow upload would double the user's wait.
-const RETRYABLE_CATEGORIES: ReadonlySet<AppErrorCategory> = new Set([
-  'network_unavailable',
-  'rate_limited',
-  'provider_unavailable',
-]);
 const PROVIDER = 'openrouter';
 
 export function createOpenRouterClient({
@@ -116,8 +110,14 @@ export function createOpenRouterClient({
   };
 }
 
+/**
+ * Requests are paid, so a request is repeated automatically only when OpenRouter explicitly
+ * refused it before doing the work (a rate limit). Network failures, timeouts, server errors, and
+ * unreadable responses can all follow a request that OpenRouter completed and billed; repeating
+ * those is left to the user.
+ */
 function isRetryableError(error: unknown): boolean {
-  return isAppError(error) && RETRYABLE_CATEGORIES.has(error.category);
+  return isAppError(error) && error.category === 'rate_limited' && error.delivery === 'rejected';
 }
 
 function defaultSleep(delayMs: number): Promise<void> {
@@ -145,6 +145,7 @@ async function executeJsonRequest({
     throw createAppError('missing_token', 'OpenRouter API token is required.', {
       provider: PROVIDER,
       retryable: false,
+      delivery: 'not_sent',
     });
   }
 

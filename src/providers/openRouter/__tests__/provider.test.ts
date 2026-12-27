@@ -9,7 +9,7 @@ describe('OpenRouter provider', () => {
     await expect(provider.transcribeAudio({ audio: { base64Audio: 'PRIVATE_AUDIO', format: 'm4a' },
       sourceLanguageId: 'arabic', modelPresetId: 'balanced',
       transcriptionModelId: 'microsoft/mai-transcribe-1.5',
-    })).rejects.toMatchObject({ retryable: false,
+    })).rejects.toMatchObject({ retryable: false, delivery: 'not_sent',
       message: expect.stringContaining('Choose Whisper Large V3 Turbo') });
     expect(requestTranscription).not.toHaveBeenCalled();
   });

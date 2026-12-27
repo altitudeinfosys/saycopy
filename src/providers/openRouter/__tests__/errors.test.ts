@@ -117,6 +117,32 @@ describe('OpenRouter error mapper', () => {
     expectSerializedErrorToBeSanitized(error);
   });
 
+  it.each([400, 401, 402, 403, 404, 413, 422, 429] as const)(
+    'marks HTTP %i as a refusal that did no work',
+    (status) => {
+      expect(mapOpenRouterHttpError(status)).toEqual(
+        expect.objectContaining({ delivery: 'rejected' }),
+      );
+    },
+  );
+
+  it.each([500, 502, 503, 504, 524, 529, 302, 600] as const)(
+    'marks HTTP %i as an unknown outcome that may have been completed',
+    (status) => {
+      expect(mapOpenRouterHttpError(status)).toEqual(
+        expect.objectContaining({ delivery: 'uncertain' }),
+      );
+    },
+  );
+
+  it('marks network, timeout, and unreadable responses as unknown outcomes', () => {
+    expect(mapOpenRouterNetworkError()).toEqual(expect.objectContaining({ delivery: 'uncertain' }));
+    expect(mapOpenRouterTimeoutError()).toEqual(expect.objectContaining({ delivery: 'uncertain' }));
+    expect(mapOpenRouterMalformedResponseError()).toEqual(
+      expect.objectContaining({ delivery: 'uncertain' }),
+    );
+  });
+
   it('maps network failures to network_unavailable without leaking the original error text', () => {
     const error = mapOpenRouterNetworkError(
       new Error('fetch failed for Authorization: Bearer sk-or-v1-secret-token'),

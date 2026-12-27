@@ -28,6 +28,30 @@ it('reports safe HTTP diagnostics once, excluding the original message and paylo
   expect(JSON.stringify(diagnostics)).not.toMatch(/private|secret|BASE64/);
 });
 
+it('reports the fixed delivery outcome and drops any value outside the allowlist', () => {
+  const capture = jest.fn();
+  configureErrorReporting(capture);
+  reportError(createAppError('timeout', 'private transcript', {
+    provider: 'openrouter', retryable: true, delivery: 'uncertain',
+  }), 'pendingRecordingStore.sendPending');
+  reportError({ category: 'unknown', message: 'private transcript',
+    delivery: 'sk-or-v1-secret BASE64_PRIVATE_AUDIO' }, 'pendingRecordingStore.sendRecorded');
+  expect(capture.mock.calls[0][1]).toEqual({ operation: 'pendingRecordingStore.sendPending',
+    category: 'timeout', provider: 'openrouter', retryable: true, delivery: 'uncertain' });
+  expect(capture.mock.calls[1][1]).toEqual({
+    operation: 'pendingRecordingStore.sendRecorded', category: 'unknown' });
+  expect(JSON.stringify(capture.mock.calls)).not.toMatch(/private|secret|BASE64/);
+});
+
+it('keeps only a well-formed delivery tag when scrubbing an event', () => {
+  const kept = scrubErrorEvent({ type: undefined, tags: { operation: 'client.executeWithRetries',
+    category: 'timeout', delivery: 'uncertain' } });
+  expect(kept.tags).toEqual({ operation: 'client.executeWithRetries', category: 'timeout',
+    delivery: 'uncertain' });
+  const dropped = scrubErrorEvent({ type: undefined, tags: { delivery: 'private transcript text' } });
+  expect(dropped.tags).toEqual({});
+});
+
 it('records distinct failures and never lets a broken reporting sink interrupt recovery', () => {
   const capture = jest.fn(() => { throw new Error('reporter unavailable'); });
   configureErrorReporting(capture);

@@ -3,7 +3,14 @@ import type { ErrorEvent, StackFrame } from '@sentry/core';
 
 import { configureErrorReporting } from './errorReporting';
 
-const SAFE_TAGS = new Set(['operation', 'category', 'provider', 'retryable', 'httpStatus']);
+const SAFE_TAGS = new Set([
+  'operation',
+  'category',
+  'provider',
+  'retryable',
+  'httpStatus',
+  'delivery',
+]);
 
 /** Reconstruct rather than redact: newly added SDK fields cannot leak content. */
 export function scrubErrorEvent(event: ErrorEvent): ErrorEvent {
