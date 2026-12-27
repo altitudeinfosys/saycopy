@@ -1,7 +1,10 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import { AppState, type AppStateStatus } from 'react-native';
 
-import { PENDING_RECORDING_MAX_AGE_MS } from '../../audio/pendingRecordingStore';
+import {
+  PENDING_RECORDING_MAX_AGE_MS,
+  RECORDING_NOT_STORED_MESSAGE,
+} from '../../audio/pendingRecordingStore';
 import {
   createRecordingRecoveryHarness as createHarness,
   SYNTHETIC_AUDIO,
@@ -922,6 +925,78 @@ describe('RecordScreen recording recovery', () => {
     expect(JSON.parse(harness.fileSystem.getRetainedMetadata() ?? '{}')).toMatchObject({
       reason: 'not_sent',
     });
+  });
+
+  it('sends nothing and says why when the recording cannot be stored on the device', async () => {
+    const harness = createHarness();
+    const runTranscription = createRunTranscription().mockResolvedValue(createSuccessResult());
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    harness.fileSystem.failNext('moveAudioIntoPlace');
+    await recordAndStop();
+
+    expect(await screen.findByText(RECORDING_NOT_STORED_MESSAGE)).toBeTruthy();
+    // No request without a stored, marked recording behind it.
+    expect(runTranscription).not.toHaveBeenCalled();
+    // It could not be kept where the 24 hour limit applies, so it is not left lying around.
+    expect(harness.deleteTemporaryAudio).toHaveBeenCalledTimes(1);
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(harness.fileSystem.getRetainedMetadata()).toBeNull();
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+    expect(screen.queryByText('Saved to history')).toBeNull();
+
+    // Once the device can store a recording again, recording works as usual.
+    await recordAndStop();
+    expect(await screen.findByText('Saved to history')).toBeTruthy();
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the recording unsent when it cannot be marked, and sends it on Try again', async () => {
+    const harness = createHarness();
+    const runTranscription = createRunTranscription().mockResolvedValue(createSuccessResult());
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    harness.fileSystem.failNext('writeMetadata', undefined, 2);
+    await recordAndStop();
+
+    expect(
+      await screen.findByText(
+        'Could not get the recording ready to send. Nothing was sent to OpenRouter.',
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText('Recording kept on this device')).toBeTruthy();
+    expect(runTranscription).not.toHaveBeenCalled();
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(harness.deleteTemporaryAudio).not.toHaveBeenCalled();
+
+    // Still unable to write: Try again sends nothing.
+    harness.fileSystem.failNext('writeMetadata');
+    fireEvent.press(screen.getByRole('button', { name: 'Try again' }));
+    expect(
+      await screen.findByText(
+        'Could not get the recording ready to send. Nothing was sent to OpenRouter. Try again.',
+      ),
+    ).toBeTruthy();
+    expect(runTranscription).not.toHaveBeenCalled();
+
+    // Able to write again: the recording is marked, sent once, and deleted.
+    fireEvent.press(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Saved to history')).toBeTruthy();
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(harness.fileSystem.getRetainedMetadata()).toBeNull();
   });
 
   it('does not report a finished recording as an error when a late Stop finds nothing to do', async () => {

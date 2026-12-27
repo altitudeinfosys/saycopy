@@ -2,6 +2,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import {
   PENDING_RECORDING_MAX_AGE_LABEL,
+  RECORDING_NOT_READY_MESSAGE,
   type PendingRecording,
   type PendingRecordingOrigin,
 } from '../audio/pendingRecordingStore';
@@ -22,8 +23,7 @@ export const MISSING_PROVIDER_KEY_MESSAGE =
 
 export const DISCARD_FAILED_MESSAGE = 'Could not delete the recording. Try again.';
 
-export const SEND_NOT_STARTED_MESSAGE =
-  'Could not get the recording ready to send. Nothing was sent to OpenRouter. Try again.';
+export const SEND_NOT_STARTED_MESSAGE = `${RECORDING_NOT_READY_MESSAGE} Nothing was sent to OpenRouter. Try again.`;
 
 const ORIGIN_TAB_LABELS: Record<PendingRecordingOrigin, string> = {
   transcribe: 'Transcribe',

@@ -5,6 +5,9 @@ import {
   classifySendFailure,
   createPendingRecordingStore,
   PENDING_RECORDING_MAX_AGE_MS,
+  RECORDING_NOT_READY_MESSAGE,
+  RECORDING_NOT_STORED_MESSAGE,
+  RECORDING_SLOT_OCCUPIED_MESSAGE,
 } from '../pendingRecordingStore';
 import { createInMemoryPendingRecordingFileSystem } from '../test/inMemoryPendingRecordingFileSystem';
 
@@ -443,72 +446,287 @@ describe('pending recording store', () => {
       expect(fileSystem.getRetainedMetadata()).toBeNull();
     });
 
-    it('still sends when the clip cannot be staged, and leaves the file to the recorder', async () => {
-      const capture = jest.fn();
-      configureErrorReporting(capture);
-      const { fileSystem, store } = createHarness();
-      const send = jest.fn(async () => undefined);
-      fileSystem.failNext('moveAudioIntoPlace');
+    describe('when the clip cannot be stored and marked first', () => {
+      const SECOND_URI = 'file:///synthetic-cache/Audio/recording-2.m4a';
 
-      await expect(
-        store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send }),
-      ).resolves.toEqual({ status: 'sent' });
+      it.each([
+        ['the move into the kept-recording folder fails', 'moveAudioIntoPlace', 1],
+        ['the possibly-sent note cannot be written', 'writeMetadata', 1],
+        ['no note can be written at all', 'writeMetadata', 2],
+      ] as const)('makes no request when %s', async (_name, operation, times) => {
+        const { fileSystem, store } = createHarness();
+        const send = jest.fn(async () => undefined);
+        fileSystem.failNext(operation, undefined, times);
 
-      expect(send).toHaveBeenCalledWith(createRecordedAudio());
-      expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(true);
-      expect(fileSystem.getRetainedAudio()).toBeNull();
-      expect(capture.mock.calls.map(([, diagnostics]) => diagnostics.operation)).toEqual([
-        'pendingRecordingStore.stage',
-      ]);
-    });
-
-    it('falls back to a plain failure when the clip can be neither staged nor kept', async () => {
-      const { fileSystem, store } = createHarness();
-      fileSystem.failNext('moveAudioIntoPlace');
-
-      await expect(
-        store.sendRecorded(createRecordedAudio(), {
+        const outcome = await store.sendRecorded(createRecordedAudio(), {
           origin: 'transcribe',
-          send: async () => {
-            fileSystem.failNext('moveAudioIntoPlace');
-            throw networkError;
-          },
-        }),
-      ).resolves.toEqual({ status: 'failed', error: networkError });
-      expect(store.getState()).toEqual({ pending: null, sendingOrigin: null });
-    });
+          send,
+        });
 
-    it('keeps the clip after a failure even when staging had not been possible', async () => {
-      const { fileSystem, store } = createHarness();
-      fileSystem.failNext('moveAudioIntoPlace');
+        expect(send).not.toHaveBeenCalled();
+        expect(outcome.status).not.toBe('sent');
+        // Whatever is left on disk never claims, or hides, a request that was not made.
+        expect(fileSystem.getRetainedMetadata() ?? '').not.toContain('uncertain');
+        expect(store.getState().sendingOrigin).toBeNull();
+      });
 
-      await expect(
-        store.sendRecorded(createRecordedAudio(), {
+      it('neither sends nor keeps a clip that cannot be moved, and says why', async () => {
+        const capture = jest.fn();
+        configureErrorReporting(capture);
+        const { fileSystem, store } = createHarness();
+        const send = jest.fn(async () => undefined);
+        fileSystem.failNext('moveAudioIntoPlace', new Error(`rename failed for ${RECORDED_URI}`));
+
+        const outcome = await store.sendRecorded(createRecordedAudio(), {
           origin: 'transcribe',
-          send: async () => {
-            throw missingTokenError;
+          send,
+        });
+
+        expect(outcome).toEqual({
+          status: 'failed',
+          error: {
+            category: 'unknown',
+            delivery: 'not_sent',
+            message: RECORDING_NOT_STORED_MESSAGE,
+            retryable: false,
           },
-        }),
-      ).resolves.toEqual({ status: 'retained', error: missingTokenError });
-      expect(store.getState().pending).toMatchObject({ reason: 'not_sent' });
-      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
-    });
+        });
+        expect(send).not.toHaveBeenCalled();
+        expect(store.getState()).toEqual({ pending: null, sendingOrigin: null });
+        // Nothing is in the kept-recording folder; the recorder still owns its temporary file
+        // and deletes it when it is told the send failed.
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+        expect(fileSystem.getRetainedMetadata()).toBeNull();
+        expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(true);
+        expect(capture.mock.calls.map(([, diagnostics]) => diagnostics)).toEqual([
+          { operation: 'pendingRecordingStore.stage', category: 'unknown' },
+          {
+            operation: 'pendingRecordingStore.sendRecordedNotStaged',
+            category: 'unknown',
+            delivery: 'not_sent',
+            retryable: false,
+          },
+        ]);
+        expect(JSON.stringify(capture.mock.calls)).not.toContain('synthetic-cache');
+      });
 
-    it('offers nothing misleading when the staging note cannot be written and the app dies', async () => {
-      const { fileSystem, store } = createHarness();
-      const send = jest.fn(() => new Promise<void>(() => undefined));
-      fileSystem.failNext('writeMetadata');
+      it('makes no request for a clip that has no file', async () => {
+        const { store } = createHarness();
+        const send = jest.fn(async () => undefined);
 
-      void store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send });
-      await flushMicrotasks();
-      expect(send).toHaveBeenCalledTimes(1);
+        await expect(
+          store.sendRecorded(
+            { base64Audio: SYNTHETIC_AUDIO, format: 'm4a' },
+            { origin: 'transcribe', send },
+          ),
+        ).resolves.toMatchObject({ status: 'failed', error: { delivery: 'not_sent' } });
+        expect(send).not.toHaveBeenCalled();
+      });
 
-      const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
-      nextLaunch.restore();
+      it('lets the next recording be stored and sent once the device can store it again', async () => {
+        const { fileSystem, store } = createHarness();
+        fileSystem.failNext('moveAudioIntoPlace');
+        await store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => undefined,
+        });
+        fileSystem.addRecordedFile(SECOND_URI, 'SECOND');
+        const send = jest.fn(async () => {
+          expect(fileSystem.getRetainedAudio()).toBe('SECOND');
+          expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({
+            reason: 'uncertain',
+          });
+        });
 
-      // Audio without a note is deleted, never restored as "nothing was sent".
-      expect(nextLaunch.getState().pending).toBeNull();
-      expect(fileSystem.getRetainedAudio()).toBeNull();
+        await expect(
+          store.sendRecorded(createRecordedAudio(SECOND_URI), { origin: 'transcribe', send }),
+        ).resolves.toEqual({ status: 'sent' });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+      });
+
+      it('leaves nothing to restore when a failed move cannot be cleaned up either', async () => {
+        const capture = jest.fn();
+        configureErrorReporting(capture);
+        const { fileSystem, store } = createHarness();
+        const send = jest.fn(async () => undefined);
+        // A move that stops halfway: a partial file is in the folder and cannot be deleted yet.
+        fileSystem.setRetained({ audio: 'PARTIAL' });
+        fileSystem.failNext('moveAudioIntoPlace');
+        fileSystem.failNext('deleteAll');
+
+        await expect(
+          store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send }),
+        ).resolves.toMatchObject({ status: 'failed' });
+
+        expect(send).not.toHaveBeenCalled();
+        expect(store.getState().pending).toBeNull();
+        expect(fileSystem.getRetainedMetadata()).toBe('{"version":1,"status":"removed"}');
+        expect(capture.mock.calls.map(([, diagnostics]) => diagnostics.operation)).toEqual([
+          'pendingRecordingStore.stage',
+          'pendingRecordingStore.stageCleanup',
+          'pendingRecordingStore.sendRecordedNotStaged',
+        ]);
+
+        // If the app dies here, the next launch deletes the leftover instead of offering it.
+        const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+        nextLaunch.restore();
+        expect(nextLaunch.getState().pending).toBeNull();
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+        expect(fileSystem.getRetainedMetadata()).toBeNull();
+      });
+
+      it('retries a failed cleanup on the next retention check in the same session', async () => {
+        const { fileSystem, store } = createHarness();
+        fileSystem.setRetained({ audio: 'PARTIAL' });
+        fileSystem.failNext('moveAudioIntoPlace');
+        fileSystem.failNext('deleteAll');
+        await store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => undefined,
+        });
+        expect(fileSystem.getRetainedAudio()).toBe('PARTIAL');
+
+        store.enforceRetention();
+
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+        expect(fileSystem.getRetainedMetadata()).toBeNull();
+      });
+
+      it('keeps the clip as unsent when only the possibly-sent note could not be written', async () => {
+        const capture = jest.fn();
+        configureErrorReporting(capture);
+        const { fileSystem, store } = createHarness();
+        const send = jest.fn(async () => undefined);
+        fileSystem.failNext('writeMetadata');
+
+        const outcome = await store.sendRecorded(createRecordedAudio(), {
+          origin: 'translate',
+          send,
+        });
+
+        expect(outcome).toMatchObject({
+          status: 'retained',
+          error: { delivery: 'not_sent', message: RECORDING_NOT_READY_MESSAGE },
+        });
+        expect(send).not.toHaveBeenCalled();
+        expect(store.getState()).toEqual({
+          pending: {
+            origin: 'translate',
+            reason: 'not_sent',
+            retainedAt: START_TIME,
+            expiresAt: START_TIME + PENDING_RECORDING_MAX_AGE_MS,
+            durationMs: 4200,
+            message: RECORDING_NOT_READY_MESSAGE,
+          },
+          sendingOrigin: null,
+        });
+        expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+        // The second attempt to write a note worked, and it says what is true: nothing was sent.
+        expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toEqual({
+          version: 1,
+          origin: 'translate',
+          reason: 'not_sent',
+          retainedAt: START_TIME,
+          durationMs: 4200,
+        });
+        expect(capture.mock.calls.map(([, diagnostics]) => diagnostics.operation)).toEqual([
+          'pendingRecordingStore.stageMetadata',
+          'pendingRecordingStore.sendRecordedNotMarked',
+        ]);
+
+        // After a restart it is still offered, still as unsent.
+        const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+        nextLaunch.restore();
+        expect(nextLaunch.getState().pending).toMatchObject({
+          origin: 'translate',
+          reason: 'not_sent',
+        });
+      });
+
+      it('offers the clip for this session only when no note can be written at all', async () => {
+        const { fileSystem, store } = createHarness();
+        const send = jest.fn(async () => undefined);
+        fileSystem.failNext('writeMetadata', undefined, 2);
+
+        await expect(
+          store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send }),
+        ).resolves.toMatchObject({ status: 'retained' });
+
+        expect(send).not.toHaveBeenCalled();
+        expect(store.getState().pending).toMatchObject({ reason: 'not_sent' });
+        expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+        expect(fileSystem.getRetainedMetadata()).toBeNull();
+
+        // If the app dies now, audio without a note is deleted, never restored with a guess.
+        const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+        nextLaunch.restore();
+        expect(nextLaunch.getState().pending).toBeNull();
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+      });
+
+      it('sends an unmarked clip on Try again only after the possibly-sent note is on disk', async () => {
+        const { fileSystem, store } = createHarness();
+        fileSystem.failNext('writeMetadata', undefined, 2);
+        await store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => undefined,
+        });
+
+        // The device still cannot write: Try again sends nothing and keeps the clip.
+        const blockedSend = jest.fn(async () => undefined);
+        fileSystem.failNext('writeMetadata');
+        await expect(store.sendPending(blockedSend)).resolves.toEqual({ status: 'not_started' });
+        expect(blockedSend).not.toHaveBeenCalled();
+        expect(store.getState().pending).toMatchObject({ reason: 'not_sent' });
+        expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+
+        // The device can write again: the note goes down first, then the request.
+        const send = jest.fn(async (audio: FlowAudioInput) => {
+          expect(audio.base64Audio).toBe(SYNTHETIC_AUDIO);
+          expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({
+            reason: 'uncertain',
+          });
+        });
+        await expect(store.sendPending(send)).resolves.toEqual({ status: 'sent' });
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(store.getState()).toEqual({ pending: null, sendingOrigin: null });
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+        expect(fileSystem.getRetainedMetadata()).toBeNull();
+      });
+
+      it('can discard an unmarked clip, and marks it removed if the file resists deletion', async () => {
+        const { fileSystem, store } = createHarness();
+        fileSystem.failNext('writeMetadata', undefined, 2);
+        await store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => undefined,
+        });
+
+        fileSystem.failNext('deleteAll');
+        expect(store.discard()).toBe(false);
+        expect(fileSystem.getRetainedMetadata()).toBe('{"version":1,"status":"removed"}');
+
+        expect(store.discard()).toBe(true);
+        expect(store.getState().pending).toBeNull();
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+        expect(fileSystem.getRetainedMetadata()).toBeNull();
+      });
+
+      it('expires an unmarked clip like any other kept recording', async () => {
+        const { advanceTime, fileSystem, store } = createHarness();
+        fileSystem.failNext('writeMetadata', undefined, 2);
+        await store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => undefined,
+        });
+
+        advanceTime(PENDING_RECORDING_MAX_AGE_MS);
+        store.enforceRetention();
+
+        expect(store.getState().pending).toBeNull();
+        expect(fileSystem.getRetainedAudio()).toBeNull();
+      });
     });
 
     it('refuses a second send while one is running instead of sending both', async () => {
@@ -538,20 +756,24 @@ describe('pending recording store', () => {
       await expect(first).resolves.toEqual({ status: 'sent' });
     });
 
-    it('never overwrites a kept recording with a new one', async () => {
+    it('neither sends nor overwrites when another recording is already waiting', async () => {
       const { fileSystem, store } = createHarness();
       await store.retain(createRecordedAudio(), { origin: 'translate', reason: 'rejected' });
       fileSystem.addRecordedFile('file:///synthetic-cache/Audio/recording-2.m4a', 'SECOND');
+      const send = jest.fn(async () => undefined);
 
       await expect(
         store.sendRecorded(createRecordedAudio('file:///synthetic-cache/Audio/recording-2.m4a'), {
           origin: 'transcribe',
-          send: async () => {
-            throw networkError;
-          },
+          send,
         }),
-      ).resolves.toEqual({ status: 'failed', error: networkError });
+      ).resolves.toMatchObject({
+        status: 'failed',
+        error: { delivery: 'not_sent', message: RECORDING_SLOT_OCCUPIED_MESSAGE },
+      });
 
+      // It could not be stored first, so it was not sent.
+      expect(send).not.toHaveBeenCalled();
       expect(store.getState().pending).toMatchObject({ origin: 'translate', reason: 'rejected' });
       expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
       expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({

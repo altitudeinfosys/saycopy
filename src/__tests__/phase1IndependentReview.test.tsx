@@ -492,6 +492,43 @@ describe('Phase 1 independent review regressions', () => {
     expect(createHistorySpy).not.toHaveBeenCalled();
   }, 15000);
 
+  it.each([
+    ['the recording cannot be moved into the kept-recording folder', 'moveAudioIntoPlace', 1],
+    ['the possibly-sent mark cannot be written', 'writeMetadata', 1],
+    ['nothing at all can be written', 'writeMetadata', 2],
+  ] as const)(
+    'RE-REVIEW: no request reaches the provider when %s before the first send',
+    async (_name, operation, times) => {
+      const harness = createRecordingRecoveryHarness();
+      const provider = {
+        transcribeAudio: jest.fn(async () => ({ text: 'Must not be requested', modelId: 'stt' })),
+        cleanupTranscript: jest.fn(),
+        translateText: jest.fn(),
+      };
+      const { dependencies, historyRepository } = createAppUnderTest(harness, provider);
+      const createHistorySpy = jest.spyOn(historyRepository, 'createHistoryItem');
+
+      render(<AppShell dependencies={dependencies} recordingController={harness.recordingController} />);
+      harness.fileSystem.failNext(operation, undefined, times);
+      fireEvent.press(await screen.findByRole('button', { name: 'Tap to record' }));
+      fireEvent.press(await screen.findByRole('button', { name: 'Stop recording' }));
+
+      // The user is told, in the app's own words, that nothing was sent.
+      expect(await screen.findByText(/[Nn]othing was sent to OpenRouter/)).toBeTruthy();
+      expect(provider.transcribeAudio).not.toHaveBeenCalled();
+      expect(createHistorySpy).not.toHaveBeenCalled();
+
+      // A crash at this point leaves nothing that claims, or hides, a paid request.
+      const nextLaunch = createPendingRecordingStore({
+        fileSystem: harness.fileSystem,
+        now: () => SYNTHETIC_START_TIME + 5_000,
+      });
+      nextLaunch.restore();
+      expect(nextLaunch.getState().pending?.reason ?? 'not_sent').toBe('not_sent');
+      expect(provider.transcribeAudio).not.toHaveBeenCalled();
+    },
+  );
+
   it('VERIFICATION: the assembled client sends a failed 500 once and never retries it on its own', async () => {
     const secureStore = createMemorySecureStore('sk-or-v1-synthetic-token');
     const fetchMock = jest

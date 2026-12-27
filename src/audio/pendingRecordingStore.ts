@@ -1,6 +1,11 @@
 import { Directory, File, Paths } from 'expo-file-system';
 
-import { isAppError, isAppErrorDelivery } from '../domain/errors';
+import {
+  createAppError,
+  isAppError,
+  isAppErrorDelivery,
+  type AppError,
+} from '../domain/errors';
 import type { FlowAudioInput } from '../flows/types';
 import { reportError } from '../observability/errorReporting';
 
@@ -84,8 +89,21 @@ export type RecordedFile = {
 
 export type RecordedAudioSendOutcome =
   | { readonly status: 'sent' }
+  /** The recording is kept on the device and offered on the kept-recording card. */
   | { readonly status: 'retained'; readonly error: unknown }
+  /** The recording is not kept. `error` says why; its `delivery` says whether anything was sent. */
   | { readonly status: 'failed'; readonly error: unknown };
+
+/** Shown on the kept-recording card, followed by "Nothing was sent to OpenRouter." */
+export const RECORDING_NOT_READY_MESSAGE = 'Could not get the recording ready to send.';
+
+/** Shown when a recording could not be stored at all, so it was neither sent nor kept. */
+export const RECORDING_NOT_STORED_MESSAGE =
+  'Could not store the recording on this device, so nothing was sent to OpenRouter. Check that your phone has free storage, then record again.';
+
+/** Shown if a recording finishes while another one is still waiting for a decision. */
+export const RECORDING_SLOT_OCCUPIED_MESSAGE =
+  'Another recording is waiting on this device, so this one was not sent. Send or discard the waiting recording, then record again.';
 
 export type PendingRecordingSender = (audio: FlowAudioInput) => Promise<void>;
 
@@ -108,8 +126,9 @@ export type PendingRecordingStore = {
     },
   ) => Promise<boolean>;
   /**
-   * First send of a just-recorded clip. The clip is moved into the slot before `send` runs and
-   * deleted when it succeeds; a failed clip stays there instead of being deleted.
+   * First send of a just-recorded clip. The clip is moved into the slot and marked as possibly
+   * sent before `send` runs, and deleted when it succeeds; a failed clip stays there instead of
+   * being deleted. If the clip cannot be stored and marked first, `send` is never called.
    */
   readonly sendRecorded: (
     audio: FlowAudioInput,
@@ -202,6 +221,11 @@ export function classifySendFailure(error: unknown): PendingRecordingReason {
   }
 
   return 'uncertain';
+}
+
+// A failure on this device before any request was made. The message is app-authored.
+function createNotSentError(message: string): AppError {
+  return createAppError('unknown', message, { retryable: false, delivery: 'not_sent' });
 }
 
 // Only app-authored messages are shown; arbitrary exception text could carry user content.
@@ -347,7 +371,7 @@ export function createPendingRecordingStore({
       readonly message?: string;
     },
     operations: { readonly move: string; readonly cleanup: string; readonly metadata: string },
-  ): Promise<PendingRecording | null> {
+  ): Promise<{ readonly pending: PendingRecording; readonly isDurable: boolean } | null> {
     if (!recording.uri) {
       return null;
     }
@@ -358,7 +382,8 @@ export function createPendingRecordingStore({
       await fileSystem.moveAudioIntoPlace(recording.uri);
     } catch (error) {
       reportError(error, operations.move);
-      deleteFiles(operations.cleanup);
+      // Anything a failed move left behind must not be restored at the next launch.
+      removeFiles(operations.cleanup);
       isMovingAudio = false;
       return null;
     }
@@ -375,10 +400,10 @@ export function createPendingRecordingStore({
       ...(details.message ? { message: details.message } : {}),
     };
 
-    persist(pending, operations.metadata);
+    const isDurable = persist(pending, operations.metadata);
     isMovingAudio = false;
 
-    return pending;
+    return { pending, isDurable };
   }
 
   async function retain(
@@ -394,17 +419,19 @@ export function createPendingRecordingStore({
       return false;
     }
 
-    const pending = await moveIntoSlot(recording, details, {
+    const kept = await moveIntoSlot(recording, details, {
       move: 'pendingRecordingStore.retain',
       cleanup: 'pendingRecordingStore.retainCleanup',
       metadata: 'pendingRecordingStore.retainMetadata',
     });
 
-    if (!pending) {
+    if (!kept) {
       return false;
     }
 
-    setState({ ...state, pending });
+    // Nothing was sent, so a recording whose note could not be written is still offered for
+    // this session. Without the note, the next launch sweep deletes it.
+    setState({ ...state, pending: kept.pending });
 
     return true;
   }
@@ -488,66 +515,84 @@ export function createPendingRecordingStore({
       setState({ ...state, sendingOrigin: origin });
 
       try {
-        // Staged before the request so a crash mid-flight cannot lose the recording or hide
-        // that it may already have been processed. An occupied slot is never overwritten.
-        const staged = state.pending
-          ? null
-          : await moveIntoSlot(
-              audio,
-              { origin, reason: 'uncertain' },
-              {
-                move: 'pendingRecordingStore.stage',
-                cleanup: 'pendingRecordingStore.stageCleanup',
-                metadata: 'pendingRecordingStore.stageMetadata',
-              },
-            );
+        // Fail closed: the request is made only after the recording is on the device and
+        // durably marked as possibly sent. Otherwise a crash mid-flight could lose the
+        // recording, or hide that it may already have been processed and charged.
+        if (state.pending) {
+          // One slot, and a kept recording is never overwritten.
+          const error = createNotSentError(RECORDING_SLOT_OCCUPIED_MESSAGE);
+          reportError(error, 'pendingRecordingStore.sendRecordedOccupied');
+
+          return { status: 'failed', error };
+        }
+
+        const staging = await moveIntoSlot(
+          audio,
+          { origin, reason: 'uncertain' },
+          {
+            move: 'pendingRecordingStore.stage',
+            cleanup: 'pendingRecordingStore.stageCleanup',
+            metadata: 'pendingRecordingStore.stageMetadata',
+          },
+        );
+
+        if (!staging) {
+          // The recording never reached the kept-recording folder. The only other place it
+          // could stay is the recorder's temporary file, which the 24 hour limit and the launch
+          // sweep cannot reach, so it is not kept: the caller deletes it and tells the user.
+          const error = createNotSentError(RECORDING_NOT_STORED_MESSAGE);
+          reportError(error, 'pendingRecordingStore.sendRecordedNotStaged');
+
+          return { status: 'failed', error };
+        }
+
+        if (!staging.isDurable) {
+          // The audio is in place but its note is not. Nothing was sent, so it is offered as
+          // unsent; one more attempt is made to write that down so it can outlive a restart.
+          const error = createNotSentError(RECORDING_NOT_READY_MESSAGE);
+          reportError(error, 'pendingRecordingStore.sendRecordedNotMarked');
+          const unsent: PendingRecording = {
+            ...staging.pending,
+            reason: 'not_sent',
+            message: RECORDING_NOT_READY_MESSAGE,
+          };
+          persist(unsent, 'pendingRecordingStore.stageUnsentMetadata');
+          setState({ ...state, pending: unsent });
+
+          return { status: 'retained', error };
+        }
+
+        const staged = staging.pending;
         stagedSend = staged;
 
         try {
-          await send(staged ? { ...audio, uri: fileSystem.getAudioUri() } : audio);
+          await send({ ...audio, uri: fileSystem.getAudioUri() });
         } catch (error) {
           reportError(error, 'pendingRecordingStore.sendRecorded');
 
           if (!shouldRetain(error)) {
-            if (staged) {
-              // The user cancelled on purpose, so the staged copy goes too.
-              removeFiles('pendingRecordingStore.deleteCancelled');
-            }
+            // The user cancelled on purpose, so the staged copy goes too.
+            removeFiles('pendingRecordingStore.deleteCancelled');
 
             return { status: 'failed', error };
           }
 
-          if (staged) {
-            const message = getDisplayMessage(error);
-            const failed: PendingRecording = {
-              ...staged,
-              reason: classifySendFailure(error),
-              ...(message ? { message } : {}),
-            };
-            // If this write fails the disk keeps saying `uncertain`, which is the safe reading.
-            persist(failed, 'pendingRecordingStore.markFailed');
-            stagedSend = null;
-            setState({ ...state, pending: failed });
-
-            return { status: 'retained', error };
-          }
-
-          // Staging was not possible; try once more to keep the original file.
-          stagedSend = null;
-          setState({ ...state, sendingOrigin: null });
-          const wasRetained = await retain(audio, {
-            origin,
+          const message = getDisplayMessage(error);
+          const failed: PendingRecording = {
+            ...staged,
             reason: classifySendFailure(error),
-            message: getDisplayMessage(error),
-          });
+            ...(message ? { message } : {}),
+          };
+          // If this write fails the disk keeps saying `uncertain`, which is the safe reading.
+          persist(failed, 'pendingRecordingStore.markFailed');
+          stagedSend = null;
+          setState({ ...state, pending: failed });
 
-          return { status: wasRetained ? 'retained' : 'failed', error };
+          return { status: 'retained', error };
         }
 
-        if (staged) {
-          // Sent: the recording must not stay offered, even if the file resists deletion.
-          removeFiles('pendingRecordingStore.deleteSent');
-        }
+        // Sent: the recording must not stay offered, even if the file resists deletion.
+        removeFiles('pendingRecordingStore.deleteSent');
 
         return { status: 'sent' };
       } finally {

@@ -3,9 +3,11 @@ import type { PendingRecordingFileSystem } from '../pendingRecordingStore';
 export type InMemoryPendingRecordingFileSystem = PendingRecordingFileSystem & {
   /** Registers a recorded temp file so a move can find it. Unregistered moves fail. */
   readonly addRecordedFile: (uri: string, base64Audio: string) => void;
+  /** Makes the next call (or the next `times` calls) of an operation throw. */
   readonly failNext: (
     operation: 'deleteAll' | 'moveAudioIntoPlace' | 'readAudioBase64' | 'readMetadata' | 'writeMetadata',
     error?: Error,
+    times?: number,
   ) => void;
   readonly getRetainedAudio: () => string | null;
   readonly getRetainedMetadata: () => string | null;
@@ -16,7 +18,7 @@ export type InMemoryPendingRecordingFileSystem = PendingRecordingFileSystem & {
 /** Synthetic stand-in for the device cache directory. It never touches a real file. */
 export function createInMemoryPendingRecordingFileSystem(): InMemoryPendingRecordingFileSystem {
   const recordedFiles = new Map<string, string>();
-  const failures = new Map<string, Error>();
+  const failures = new Map<string, { readonly error: Error; remaining: number }>();
   let retainedAudio: string | null = null;
   let retainedMetadata: string | null = null;
 
@@ -24,8 +26,12 @@ export function createInMemoryPendingRecordingFileSystem(): InMemoryPendingRecor
     const failure = failures.get(operation);
 
     if (failure) {
-      failures.delete(operation);
-      throw failure;
+      failure.remaining -= 1;
+      if (failure.remaining <= 0) {
+        failures.delete(operation);
+      }
+
+      throw failure.error;
     }
   }
 
@@ -39,8 +45,8 @@ export function createInMemoryPendingRecordingFileSystem(): InMemoryPendingRecor
       retainedAudio = null;
       retainedMetadata = null;
     },
-    failNext(operation, error = new Error(`synthetic ${operation} failure`)) {
-      failures.set(operation, error);
+    failNext(operation, error = new Error(`synthetic ${operation} failure`), times = 1) {
+      failures.set(operation, { error, remaining: times });
     },
     getAudioUri: () => 'file:///synthetic-cache/saycopy-pending-recording/recording.m4a',
     getRetainedAudio: () => retainedAudio,

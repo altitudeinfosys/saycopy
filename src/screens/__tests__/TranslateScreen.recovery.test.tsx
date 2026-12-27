@@ -6,6 +6,7 @@ import {
   type RecordingRecoveryHarness,
 } from '../../audio/test/recordingRecoveryHarness';
 import type { AudioRecordingController } from '../../audio/audioRecorder';
+import { RECORDING_NOT_STORED_MESSAGE } from '../../audio/pendingRecordingStore';
 import { createAppError } from '../../domain/errors';
 import { configureErrorReporting } from '../../observability/errorReporting';
 import {
@@ -381,6 +382,56 @@ describe('TranslateScreen recording recovery', () => {
     expect(JSON.parse(harness.fileSystem.getRetainedMetadata() ?? '{}')).toMatchObject({
       reason: 'rejected',
     });
+  });
+
+  it('sends nothing and says why when the speech cannot be stored on the device', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const processors = createProcessors();
+    await renderTranslateScreen(harness, processors);
+
+    harness.fileSystem.failNext('moveAudioIntoPlace');
+    await speakAndStop();
+
+    expect(await screen.findByText(RECORDING_NOT_STORED_MESSAGE)).toBeTruthy();
+    expect(processors.transcribe).not.toHaveBeenCalled();
+    expect(harness.deleteTemporaryAudio).toHaveBeenCalledTimes(1);
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+    expect(screen.getByLabelText('Text to translate').props.value).toBe('');
+
+    await speakAndStop();
+    await waitFor(() => {
+      expect(screen.getByLabelText('Text to translate').props.value).toBe('Where is the station?');
+    });
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the speech unsent when it cannot be marked, and sends it on Try again', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const processors = createProcessors();
+    await renderTranslateScreen(harness, processors);
+
+    harness.fileSystem.failNext('writeMetadata', undefined, 2);
+    await speakAndStop();
+
+    expect(
+      await screen.findByText(
+        'Could not get the recording ready to send. Nothing was sent to OpenRouter.',
+      ),
+    ).toBeTruthy();
+    expect(processors.transcribe).not.toHaveBeenCalled();
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(harness.pendingRecordingStore.getState().pending).toMatchObject({
+      origin: 'translate',
+      reason: 'not_sent',
+    });
+
+    fireEvent.press(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Text to translate').props.value).toBe('Where is the station?');
+    });
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
   });
 
   it('transcribes a second recording that stops at the 3 minute cap with the same file name', async () => {

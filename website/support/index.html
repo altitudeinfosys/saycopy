@@ -323,9 +323,24 @@
             <details>
               <summary>What does “Could not get the recording ready to send” mean?</summary>
               <p>
-                SayCopy could not update the kept recording on your device, so it did not send
-                anything: <strong>Nothing was sent to OpenRouter.</strong> The recording is still
-                there. Free some storage if your phone is full, then tap the send button again.
+                Before SayCopy sends a recording, it stores the recording on your phone and marks
+                it as possibly sent, so that a dropped connection or a closed app cannot lose it or
+                hide a charge. If your phone cannot write that mark, SayCopy does not send
+                anything: <strong>Nothing was sent to OpenRouter.</strong> The recording is kept
+                and shown under <strong>Recording kept on this device</strong>. Check that your
+                phone has free storage, then tap <strong>Try again</strong>. If SayCopy closes
+                before you do, the recording may be deleted instead of being offered again.
+              </p>
+            </details>
+            <details>
+              <summary>What does “Could not store the recording on this device” mean?</summary>
+              <p>
+                The full message is <strong>Could not store the recording on this device, so
+                nothing was sent to OpenRouter. Check that your phone has free storage, then record
+                again.</strong> SayCopy could not put the recording in its private storage, so it
+                did not send it and you were not charged. Because a recording that is not in that
+                storage could not be deleted automatically after 24 hours, SayCopy deletes it right
+                away instead of keeping it. Free some storage and record again.
               </p>
             </details>
             <details>
@@ -346,9 +361,14 @@
                 <strong>Recording kept on this device</strong> when you return.
               </p>
               <p>
-                A result that is waiting for you to come back is held in memory only. If you close
-                SayCopy before returning to the tab, a Transcribe result is still in History, but
-                speech waiting for the Translate text box is lost.
+                A result that is waiting for you to come back is held in memory only; it is not
+                written to your phone's storage. If SayCopy closes before you return to the tab,
+                whether you close it or your phone closes it in the background, a Transcribe result
+                is still in History unless SayCopy told you it could not be saved. Speech waiting
+                for the Translate text box is lost, and its recording has already been deleted, so
+                you would need to record it again and it would be transcribed and charged again.
+                This matches the rest of the Translate tab: text in the text box is not stored
+                until you save a translation.
               </p>
             </details>
             <details>
