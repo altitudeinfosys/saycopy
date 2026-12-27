@@ -14,6 +14,7 @@ import {
   createTranslateProcessors,
   type AppDependencies,
 } from './runtime/appDependencies';
+import { createSpeechResultInbox } from './runtime/speechResultInbox';
 import { createDemoAppDependencies } from './storage/demoAppRepositories';
 
 function createTestAppDependencies(): AppDependencies {
@@ -34,6 +35,7 @@ function createTestAppDependencies(): AppDependencies {
     pendingRecordingStore: createPendingRecordingStore({
       fileSystem: createInMemoryPendingRecordingFileSystem(),
     }),
+    speechResultInbox: createSpeechResultInbox(),
     isProviderConfigured: async () => true,
   };
 }

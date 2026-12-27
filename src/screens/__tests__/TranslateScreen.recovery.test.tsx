@@ -5,12 +5,14 @@ import {
   SYNTHETIC_AUDIO,
   type RecordingRecoveryHarness,
 } from '../../audio/test/recordingRecoveryHarness';
+import type { AudioRecordingController } from '../../audio/audioRecorder';
 import { createAppError } from '../../domain/errors';
 import { configureErrorReporting } from '../../observability/errorReporting';
 import {
   createTranslateProcessors,
   type TranslateProcessors,
 } from '../../runtime/appDependencies';
+import { createSpeechResultInbox, type SpeechResultInbox } from '../../runtime/speechResultInbox';
 import type { SpeechPlayer } from '../../speech/speechPlayer';
 import { createSettingsRepository } from '../../storage/settingsRepository';
 import { createHistoryRepository } from '../../storage/sqlite/historyRepository';
@@ -78,9 +80,13 @@ async function renderTranslateScreen(
   {
     dependencies,
     isProviderConfigured,
+    recordingController,
+    speechResultInbox,
   }: {
     readonly dependencies?: ScreenDependencies;
     readonly isProviderConfigured?: () => Promise<boolean>;
+    readonly recordingController?: AudioRecordingController;
+    readonly speechResultInbox?: SpeechResultInbox;
   } = {},
 ) {
   const screenDependencies = dependencies ?? (await createScreenDependencies());
@@ -89,7 +95,8 @@ async function renderTranslateScreen(
       {...screenDependencies}
       isProviderConfigured={isProviderConfigured}
       pendingRecordingStore={harness.pendingRecordingStore}
-      recordingController={harness.recordingController}
+      recordingController={recordingController ?? harness.recordingController}
+      speechResultInbox={speechResultInbox}
       translateProcessors={translateProcessors}
     />,
   );
@@ -181,7 +188,274 @@ describe('TranslateScreen recording recovery', () => {
     expect(harness.startRecording).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps speech whose transcription was still running when the screen closed', async () => {
+  it('adds speech that finished while the tab was closed to the text when the tab returns', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const speechResultInbox = createSpeechResultInbox();
+    const transcribeDeferred = createDeferred<{ text: string; modelId: string }>();
+    const processors = createProcessors();
+    processors.transcribe.mockImplementationOnce(() => transcribeDeferred.promise);
+    const { dependencies, view } = await renderTranslateScreen(harness, processors, {
+      speechResultInbox,
+    });
+    await speakAndStop();
+    await waitFor(() => {
+      expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    });
+
+    view.unmount();
+    await act(async () => {
+      transcribeDeferred.resolve({ text: 'Finished while away.', modelId: 'stt' });
+      await flushMicrotasks();
+    });
+
+    // Paid once and delivered: nothing is left on the device to send a second time.
+    expect(harness.pendingRecordingStore.getState()).toEqual({ pending: null, sendingOrigin: null });
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(harness.fileSystem.getRetainedMetadata()).toBeNull();
+
+    const secondVisit = await renderTranslateScreen(harness, processors, {
+      dependencies,
+      speechResultInbox,
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Text to translate').props.value).toBe('Finished while away.');
+    });
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    expect(processors.translate).not.toHaveBeenCalled();
+
+    // Handed over once.
+    secondVisit.view.unmount();
+    await renderTranslateScreen(harness, processors, { dependencies, speechResultInbox });
+    expect(screen.getByLabelText('Text to translate').props.value).toBe('');
+  });
+
+  it('finishes a Try again that was running when the tab closed', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const speechResultInbox = createSpeechResultInbox();
+    const retryDeferred = createDeferred<{ text: string; modelId: string }>();
+    const processors = createProcessors();
+    processors.transcribe
+      .mockRejectedValueOnce(rateLimitError)
+      .mockImplementationOnce(() => retryDeferred.promise);
+    const { dependencies, view } = await renderTranslateScreen(harness, processors, {
+      speechResultInbox,
+    });
+    await speakAndStop();
+    fireEvent.press(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(processors.transcribe).toHaveBeenCalledTimes(2);
+    });
+
+    view.unmount();
+    await act(async () => {
+      retryDeferred.resolve({ text: 'Paid retry speech.', modelId: 'stt' });
+      await flushMicrotasks();
+    });
+
+    expect(harness.pendingRecordingStore.getState()).toEqual({ pending: null, sendingOrigin: null });
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+
+    await renderTranslateScreen(harness, processors, { dependencies, speechResultInbox });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Text to translate').props.value).toBe('Paid retry speech.');
+    });
+    expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull();
+    expect(processors.transcribe).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the transcribed speech when Clear is tapped while it is on its way', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const transcribeDeferred = createDeferred<{ text: string; modelId: string }>();
+    const processors = createProcessors();
+    processors.transcribe.mockImplementationOnce(() => transcribeDeferred.promise);
+    await renderTranslateScreen(harness, processors);
+
+    fireEvent.changeText(screen.getByLabelText('Text to translate'), 'Typed first.');
+    await speakAndStop();
+    await waitFor(() => {
+      expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.press(screen.getByRole('button', { name: 'Clear text' }));
+    expect(screen.getByLabelText('Text to translate').props.value).toBe('');
+
+    await act(async () => {
+      transcribeDeferred.resolve({ text: 'Spoken after the clear.', modelId: 'stt' });
+      await flushMicrotasks();
+    });
+
+    // The speech was already paid for: it arrives instead of becoming a "Send again" card.
+    await waitFor(() => {
+      expect(screen.getByLabelText('Text to translate').props.value).toBe(
+        'Spoken after the clear.',
+      );
+    });
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+    expect(harness.pendingRecordingStore.getState().pending).toBeNull();
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the speech on the device before the first request is sent', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const transcribeDeferred = createDeferred<{ text: string; modelId: string }>();
+    const processors = createProcessors();
+    processors.transcribe.mockImplementationOnce(() => transcribeDeferred.promise);
+    await renderTranslateScreen(harness, processors);
+    await speakAndStop();
+    await waitFor(() => {
+      expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    });
+
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(JSON.parse(harness.fileSystem.getRetainedMetadata() ?? '{}')).toMatchObject({
+      origin: 'translate',
+      reason: 'uncertain',
+    });
+
+    await act(async () => {
+      transcribeDeferred.resolve({ text: 'Done.', modelId: 'stt' });
+      await flushMicrotasks();
+    });
+    await waitFor(() => {
+      expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    });
+  });
+
+  it('locks Speak and the kept-recording buttons while speech is being transcribed', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const retryDeferred = createDeferred<{ text: string; modelId: string }>();
+    const processors = createProcessors();
+    processors.transcribe
+      .mockRejectedValueOnce(rateLimitError)
+      .mockImplementationOnce(() => retryDeferred.promise);
+    const discard = jest.spyOn(harness.pendingRecordingStore, 'discard');
+    await renderTranslateScreen(harness, processors);
+    await speakAndStop();
+    fireEvent.press(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(processors.transcribe).toHaveBeenCalledTimes(2);
+    });
+
+    const speakButton = screen.getByRole('button', { name: 'Transcribing' });
+    expect(speakButton.props.accessibilityState).toEqual({ disabled: true });
+    expect(screen.getByRole('button', { name: 'Try again' }).props.accessibilityState).toEqual({
+      disabled: true,
+    });
+    fireEvent.press(speakButton);
+    fireEvent.press(screen.getByRole('button', { name: 'Try again' }));
+    fireEvent.press(screen.getByRole('button', { name: 'Discard recording' }));
+
+    expect(harness.startRecording).toHaveBeenCalledTimes(1);
+    expect(processors.transcribe).toHaveBeenCalledTimes(2);
+    expect(discard).not.toHaveBeenCalled();
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+
+    await act(async () => {
+      retryDeferred.resolve({ text: 'Where is the station?', modelId: 'stt' });
+      await flushMicrotasks();
+    });
+    expect(
+      (await screen.findByRole('button', { name: 'Speak' })).props.accessibilityState,
+    ).toEqual({ disabled: false });
+  });
+
+  it('sends nothing when the kept speech cannot be marked as in flight', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const processors = createProcessors();
+    processors.transcribe.mockRejectedValueOnce(rateLimitError);
+    await renderTranslateScreen(harness, processors);
+    await speakAndStop();
+    const tryAgain = await screen.findByRole('button', { name: 'Try again' });
+
+    harness.fileSystem.failNext('writeMetadata');
+    fireEvent.press(tryAgain);
+
+    expect(
+      await screen.findByText(
+        'Could not get the recording ready to send. Nothing was sent to OpenRouter. Try again.',
+      ),
+    ).toBeTruthy();
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(JSON.parse(harness.fileSystem.getRetainedMetadata() ?? '{}')).toMatchObject({
+      reason: 'rejected',
+    });
+  });
+
+  it('transcribes a second recording that stops at the 3 minute cap with the same file name', async () => {
+    const harness = createRecordingRecoveryHarness();
+    const processors = createProcessors();
+    await renderTranslateScreen(harness, processors);
+
+    for (const expectedCalls of [1, 2]) {
+      fireEvent.press(screen.getByRole('button', { name: 'Speak' }));
+      await screen.findByRole('button', { name: 'Stop recording' });
+      await act(async () => {
+        harness.timer.fire();
+        await flushMicrotasks();
+      });
+      await waitFor(() => {
+        expect(processors.transcribe).toHaveBeenCalledTimes(expectedCalls);
+      });
+      await screen.findByRole('button', { name: 'Speak' });
+    }
+
+    expect(screen.getByLabelText('Text to translate').props.value).toBe(
+      'Where is the station? Where is the station?',
+    );
+    expect(harness.recordingController.getState()).toEqual({ status: 'stopped' });
+    expect(harness.pendingRecordingStore.getState().pending).toBeNull();
+  });
+
+  it('does not report a finished recording as an error when a late Stop finds nothing to do', async () => {
+    const capture = jest.fn();
+    configureErrorReporting(capture);
+    const harness = createRecordingRecoveryHarness();
+    const stopGate = createDeferred<void>();
+    const lateStopController: AudioRecordingController = {
+      ...harness.recordingController,
+      stop: async () => {
+        const audio = await harness.recordingController.stop();
+        await stopGate.promise;
+
+        return audio;
+      },
+    };
+    const processors = createProcessors();
+    processors.transcribe.mockRejectedValue(
+      createAppError('unknown', 'Synthetic fast failure.', {
+        provider: 'openrouter',
+        retryable: false,
+        delivery: 'not_sent',
+      }),
+    );
+    await renderTranslateScreen(harness, processors, { recordingController: lateStopController });
+
+    fireEvent.press(screen.getByRole('button', { name: 'Speak' }));
+    const stopButton = await screen.findByRole('button', { name: 'Stop recording' });
+    await act(async () => {
+      harness.timer.fire();
+      fireEvent.press(stopButton);
+      await flushMicrotasks();
+    });
+    expect(await screen.findByText('Recording kept on this device')).toBeTruthy();
+
+    await act(async () => {
+      stopGate.resolve();
+      await flushMicrotasks();
+    });
+
+    expect(screen.queryByText('No stopped recording to process.')).toBeNull();
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    expect(
+      capture.mock.calls.filter(
+        ([, diagnostics]) => diagnostics.operation === 'TranslateScreen.transcribeStoppedRecording',
+      ),
+    ).toEqual([]);
+  });
+
+  it('keeps speech for Send again when it finished after the screen closed and nothing could hold the text', async () => {
     const harness = createRecordingRecoveryHarness();
     const transcribeDeferred = createDeferred<{ text: string; modelId: string }>();
     const provider = {
@@ -240,6 +514,8 @@ describe('TranslateScreen recording recovery', () => {
     });
     expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
     expect(processors.transcribe).not.toHaveBeenCalled();
+    // Moved into place without being read into memory.
+    expect(harness.readRecordedAudio).not.toHaveBeenCalled();
 
     await renderTranslateScreen(harness, processors, { dependencies });
     fireEvent.press(await screen.findByRole('button', { name: 'Transcribe recording' }));

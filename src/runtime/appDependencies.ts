@@ -19,6 +19,10 @@ import type { LocalSqliteDatabase } from '../storage/sqlite/schema';
 import { runTranscriptionFlow, type RunTranscriptionFlowInput } from '../flows/transcriptionFlow';
 import { runTranslationFlow, type RunTranslationFlowInput } from '../flows/translationFlow';
 import { cleanupTemporaryAudio } from '../flows/temporaryAudioCleanup';
+import {
+  isStaleOpenRouterOperationError,
+  StaleOpenRouterOperationError,
+} from '../flows/staleOperation';
 import type {
   FlowAudioInput,
   FlowHistoryRepository,
@@ -29,6 +33,7 @@ import type {
   TranslationProvider,
 } from '../flows/types';
 import type { LanguageId } from '../domain/languages';
+import { createSpeechResultInbox, type SpeechResultInbox } from './speechResultInbox';
 import { createOpenRouterClient, type OpenRouterFetch } from '../providers/openRouter/client';
 import { createOpenRouterProvider } from '../providers/openRouter/provider';
 
@@ -69,6 +74,7 @@ export type AppDependencies = {
   readonly recordFlowProcessors: RecordFlowProcessors;
   readonly translateProcessors: TranslateProcessors;
   readonly pendingRecordingStore: PendingRecordingStore;
+  readonly speechResultInbox: SpeechResultInbox;
   readonly isProviderConfigured: ProviderConfigurationCheck;
 };
 
@@ -89,20 +95,7 @@ export type CreateAppDependenciesOptions = {
 
 type OpenRouterProviderDependencies = TranscriptionProvider & TranslationProvider;
 
-export class StaleOpenRouterOperationError extends Error {
-  readonly code = 'stale_openrouter_operation';
-
-  constructor() {
-    super('OpenRouter operation was cancelled.');
-    this.name = 'StaleOpenRouterOperationError';
-  }
-}
-
-export function isStaleOpenRouterOperationError(
-  error: unknown,
-): error is StaleOpenRouterOperationError {
-  return error instanceof StaleOpenRouterOperationError;
-}
+export { isStaleOpenRouterOperationError, StaleOpenRouterOperationError };
 
 export function createAppDependencies({
   createLocalDatabase = createExpoSqliteLocalDatabase,
@@ -137,6 +130,7 @@ export function createAppDependencies({
     }),
     translateProcessors: createTranslateProcessors({ provider, temporaryAudio }),
     pendingRecordingStore,
+    speechResultInbox: createSpeechResultInbox(),
     isProviderConfigured: tokenStore.hasToken,
   };
 }

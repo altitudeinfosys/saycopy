@@ -9,6 +9,10 @@ import { reportError } from '../observability/errorReporting';
  * what happens to it. Retention is bounded three ways: a single slot, the 3 minute recording cap,
  * and this age limit. The file lives in the app's private cache directory, which is excluded from
  * device backups, and it is deleted as soon as it is transcribed, discarded, or too old.
+ *
+ * A recording is moved into the slot before its first request leaves the device, marked
+ * `uncertain`. If the app dies mid-request, the next launch finds it and warns that sending it
+ * again may be charged twice, instead of losing it or presenting it as never sent.
  */
 export const PENDING_RECORDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -68,7 +72,15 @@ export const EMPTY_PENDING_RECORDING_STATE: PendingRecordingState = {
 export type PendingRecordingSendOutcome =
   | { readonly status: 'sent' }
   | { readonly status: 'failed'; readonly error: unknown }
+  /** The recording could not be marked as in flight, so no request was made. */
+  | { readonly status: 'not_started' }
   | { readonly status: 'unavailable' };
+
+/** A recorded file that has not been read into memory. */
+export type RecordedFile = {
+  readonly uri?: string;
+  readonly durationMs?: number;
+};
 
 export type RecordedAudioSendOutcome =
   | { readonly status: 'sent' }
@@ -84,16 +96,21 @@ export type PendingRecordingStore = {
   readonly restore: () => void;
   /** Deletes the retained recording once it is older than the retention limit. */
   readonly enforceRetention: () => void;
+  /** Time left before the retained recording must be deleted, or null when nothing is kept. */
+  readonly getMsUntilExpiry: () => number | null;
   /** Takes ownership of a recorded file. Returns false when it could not be kept. */
   readonly retain: (
-    audio: FlowAudioInput,
+    recording: RecordedFile,
     details: {
       readonly origin: PendingRecordingOrigin;
       readonly reason: PendingRecordingReason;
       readonly message?: string;
     },
   ) => Promise<boolean>;
-  /** First send of a just-recorded clip. A failed clip is retained instead of deleted. */
+  /**
+   * First send of a just-recorded clip. The clip is moved into the slot before `send` runs and
+   * deleted when it succeeds; a failed clip stays there instead of being deleted.
+   */
   readonly sendRecorded: (
     audio: FlowAudioInput,
     options: {
@@ -125,6 +142,13 @@ type StoredMetadata = {
   readonly retainedAt: number;
   readonly durationMs?: number;
 };
+
+/**
+ * Written over the metadata when files that should be gone could not be deleted. It names no
+ * origin or reason, so the launch sweep treats the slot as invalid and deletes it instead of
+ * offering an already-handled recording again.
+ */
+const REMOVED_MARKER = JSON.stringify({ version: METADATA_VERSION, status: 'removed' });
 
 const ORIGIN_SET: ReadonlySet<string> = new Set(PENDING_RECORDING_ORIGINS);
 const REASON_SET: ReadonlySet<string> = new Set(PENDING_RECORDING_REASONS);
@@ -241,8 +265,12 @@ export function createPendingRecordingStore({
   readonly now?: () => number;
 } = {}): PendingRecordingStore {
   let state: PendingRecordingState = EMPTY_PENDING_RECORDING_STATE;
-  let isRetaining = false;
+  let isMovingAudio = false;
   let hasRestored = false;
+  /** Files that should already be gone but could not be deleted yet. */
+  let needsDeletion = false;
+  /** The clip whose first send is running. On disk it is already marked `uncertain`. */
+  let stagedSend: PendingRecording | null = null;
   const listeners = new Set<() => void>();
 
   function setState(nextState: PendingRecordingState) {
@@ -257,6 +285,7 @@ export function createPendingRecordingStore({
   function deleteFiles(operation: string): boolean {
     try {
       fileSystem.deleteAll();
+      needsDeletion = false;
       return true;
     } catch (error) {
       reportError(error, operation);
@@ -264,8 +293,29 @@ export function createPendingRecordingStore({
     }
   }
 
+  /**
+   * Deletes a recording that must no longer be offered. When the files resist deletion, the
+   * metadata is replaced with a marker so the next launch removes them rather than restoring
+   * them, and deletion is tried again on the next retention check.
+   */
+  function removeFiles(operation: string): boolean {
+    if (deleteFiles(operation)) {
+      return true;
+    }
+
+    needsDeletion = true;
+
+    try {
+      fileSystem.writeMetadata(REMOVED_MARKER);
+    } catch (error) {
+      reportError(error, 'pendingRecordingStore.markRemoved');
+    }
+
+    return false;
+  }
+
   // Metadata holds fixed enums and numbers only: no transcript, language, key, or file path.
-  function persist(pending: PendingRecording, operation: string) {
+  function persist(pending: PendingRecording, operation: string): boolean {
     const metadata: StoredMetadata = {
       version: METADATA_VERSION,
       origin: pending.origin,
@@ -276,14 +326,63 @@ export function createPendingRecordingStore({
 
     try {
       fileSystem.writeMetadata(JSON.stringify(metadata));
+      return true;
     } catch (error) {
       // Without metadata the next launch sweep deletes the audio, which is the private outcome.
       reportError(error, operation);
+      return false;
     }
   }
 
+  function isSlotBusy() {
+    return isMovingAudio || stagedSend !== null || state.sendingOrigin !== null;
+  }
+
+  /** Moves a recorded file into the slot and writes its metadata. Null when the move failed. */
+  async function moveIntoSlot(
+    recording: RecordedFile,
+    details: {
+      readonly origin: PendingRecordingOrigin;
+      readonly reason: PendingRecordingReason;
+      readonly message?: string;
+    },
+    operations: { readonly move: string; readonly cleanup: string; readonly metadata: string },
+  ): Promise<PendingRecording | null> {
+    if (!recording.uri) {
+      return null;
+    }
+
+    isMovingAudio = true;
+
+    try {
+      await fileSystem.moveAudioIntoPlace(recording.uri);
+    } catch (error) {
+      reportError(error, operations.move);
+      deleteFiles(operations.cleanup);
+      isMovingAudio = false;
+      return null;
+    }
+
+    // The slot now holds this recording, so nothing older is waiting to be deleted.
+    needsDeletion = false;
+    const retainedAt = now();
+    const pending: PendingRecording = {
+      origin: details.origin,
+      reason: details.reason,
+      retainedAt,
+      expiresAt: retainedAt + PENDING_RECORDING_MAX_AGE_MS,
+      ...(recording.durationMs !== undefined ? { durationMs: recording.durationMs } : {}),
+      ...(details.message ? { message: details.message } : {}),
+    };
+
+    persist(pending, operations.metadata);
+    isMovingAudio = false;
+
+    return pending;
+  }
+
   async function retain(
-    audio: FlowAudioInput,
+    recording: RecordedFile,
     details: {
       readonly origin: PendingRecordingOrigin;
       readonly reason: PendingRecordingReason;
@@ -291,33 +390,20 @@ export function createPendingRecordingStore({
     },
   ): Promise<boolean> {
     // One slot: a retained recording is only ever removed by success, discard, or expiry.
-    if (state.pending || isRetaining || !audio.uri) {
+    if (state.pending || isSlotBusy()) {
       return false;
     }
 
-    isRetaining = true;
+    const pending = await moveIntoSlot(recording, details, {
+      move: 'pendingRecordingStore.retain',
+      cleanup: 'pendingRecordingStore.retainCleanup',
+      metadata: 'pendingRecordingStore.retainMetadata',
+    });
 
-    try {
-      await fileSystem.moveAudioIntoPlace(audio.uri);
-    } catch (error) {
-      reportError(error, 'pendingRecordingStore.retain');
-      deleteFiles('pendingRecordingStore.retainCleanup');
-      isRetaining = false;
+    if (!pending) {
       return false;
     }
 
-    const retainedAt = now();
-    const pending: PendingRecording = {
-      origin: details.origin,
-      reason: details.reason,
-      retainedAt,
-      expiresAt: retainedAt + PENDING_RECORDING_MAX_AGE_MS,
-      ...(audio.durationMs !== undefined ? { durationMs: audio.durationMs } : {}),
-      ...(details.message ? { message: details.message } : {}),
-    };
-
-    persist(pending, 'pendingRecordingStore.retainMetadata');
-    isRetaining = false;
     setState({ ...state, pending });
 
     return true;
@@ -333,7 +419,7 @@ export function createPendingRecordingStore({
       };
     },
     restore() {
-      if (hasRestored || state.pending || state.sendingOrigin || isRetaining) {
+      if (hasRestored || state.pending || isSlotBusy()) {
         return;
       }
 
@@ -361,36 +447,94 @@ export function createPendingRecordingStore({
         reportError(error, 'pendingRecordingStore.restore');
       }
 
-      // Expired, incomplete, unreadable, or unknown files are never kept.
-      deleteFiles('pendingRecordingStore.restoreCleanup');
+      // Expired, incomplete, unreadable, removed, or unknown files are never kept.
+      removeFiles('pendingRecordingStore.restoreCleanup');
     },
     enforceRetention() {
-      if (!state.pending || state.sendingOrigin || !isExpired(state.pending)) {
+      if (isSlotBusy()) {
         return;
       }
 
-      if (deleteFiles('pendingRecordingStore.enforceRetention')) {
+      if (!state.pending) {
+        if (needsDeletion) {
+          // Files left behind by an earlier failed deletion get another attempt.
+          deleteFiles('pendingRecordingStore.retryDeletion');
+        }
+
+        return;
+      }
+
+      if (!isExpired(state.pending)) {
+        return;
+      }
+
+      if (removeFiles('pendingRecordingStore.enforceRetention')) {
         setState({ ...state, pending: null });
       }
     },
+    getMsUntilExpiry() {
+      return state.pending ? Math.max(0, state.pending.expiresAt - now()) : null;
+    },
     retain,
     async sendRecorded(audio, { origin, send, shouldRetain = () => true }) {
-      const ownsSendingFlag = !state.sendingOrigin;
+      // One send at a time, across every screen instance. A second one never starts alongside.
+      if (isSlotBusy()) {
+        const error = new Error('Another recording is already being sent.');
+        reportError(error, 'pendingRecordingStore.sendRecordedBusy');
 
-      if (ownsSendingFlag) {
-        setState({ ...state, sendingOrigin: origin });
+        return { status: 'failed', error };
       }
 
+      setState({ ...state, sendingOrigin: origin });
+
       try {
+        // Staged before the request so a crash mid-flight cannot lose the recording or hide
+        // that it may already have been processed. An occupied slot is never overwritten.
+        const staged = state.pending
+          ? null
+          : await moveIntoSlot(
+              audio,
+              { origin, reason: 'uncertain' },
+              {
+                move: 'pendingRecordingStore.stage',
+                cleanup: 'pendingRecordingStore.stageCleanup',
+                metadata: 'pendingRecordingStore.stageMetadata',
+              },
+            );
+        stagedSend = staged;
+
         try {
-          await send(audio);
+          await send(staged ? { ...audio, uri: fileSystem.getAudioUri() } : audio);
         } catch (error) {
           reportError(error, 'pendingRecordingStore.sendRecorded');
 
           if (!shouldRetain(error)) {
+            if (staged) {
+              // The user cancelled on purpose, so the staged copy goes too.
+              removeFiles('pendingRecordingStore.deleteCancelled');
+            }
+
             return { status: 'failed', error };
           }
 
+          if (staged) {
+            const message = getDisplayMessage(error);
+            const failed: PendingRecording = {
+              ...staged,
+              reason: classifySendFailure(error),
+              ...(message ? { message } : {}),
+            };
+            // If this write fails the disk keeps saying `uncertain`, which is the safe reading.
+            persist(failed, 'pendingRecordingStore.markFailed');
+            stagedSend = null;
+            setState({ ...state, pending: failed });
+
+            return { status: 'retained', error };
+          }
+
+          // Staging was not possible; try once more to keep the original file.
+          stagedSend = null;
+          setState({ ...state, sendingOrigin: null });
           const wasRetained = await retain(audio, {
             origin,
             reason: classifySendFailure(error),
@@ -400,23 +544,27 @@ export function createPendingRecordingStore({
           return { status: wasRetained ? 'retained' : 'failed', error };
         }
 
+        if (staged) {
+          // Sent: the recording must not stay offered, even if the file resists deletion.
+          removeFiles('pendingRecordingStore.deleteSent');
+        }
+
         return { status: 'sent' };
       } finally {
-        if (ownsSendingFlag) {
-          setState({ ...state, sendingOrigin: null });
-        }
+        stagedSend = null;
+        setState({ ...state, sendingOrigin: null });
       }
     },
     async sendPending(send) {
       const startingPending = state.pending;
 
       // One send at a time, across every screen instance.
-      if (!startingPending || state.sendingOrigin || isRetaining) {
+      if (!startingPending || isSlotBusy()) {
         return { status: 'unavailable' };
       }
 
       if (isExpired(startingPending)) {
-        if (deleteFiles('pendingRecordingStore.enforceRetention')) {
+        if (removeFiles('pendingRecordingStore.enforceRetention')) {
           setState({ ...state, pending: null });
         }
 
@@ -433,7 +581,7 @@ export function createPendingRecordingStore({
         } catch (error) {
           // The retained file is gone or unreadable, so there is nothing left to offer.
           reportError(error, 'pendingRecordingStore.readAudio');
-          deleteFiles('pendingRecordingStore.readAudioCleanup');
+          removeFiles('pendingRecordingStore.readAudioCleanup');
           setState({ ...state, pending: null });
 
           return { status: 'unavailable' };
@@ -450,7 +598,10 @@ export function createPendingRecordingStore({
             ? { durationMs: startingPending.durationMs }
             : {}),
         };
-        persist(inFlight, 'pendingRecordingStore.markInFlight');
+        if (!persist(inFlight, 'pendingRecordingStore.markInFlight')) {
+          // Fail closed: sending now could leave the disk claiming nothing was ever sent.
+          return { status: 'not_started' };
+        }
 
         try {
           await send({
@@ -477,7 +628,7 @@ export function createPendingRecordingStore({
         }
 
         // Sent: the recording must not stay offered, even if the file resists deletion.
-        deleteFiles('pendingRecordingStore.deleteSent');
+        removeFiles('pendingRecordingStore.deleteSent');
         setState({ ...state, pending: null });
 
         return { status: 'sent' };
@@ -490,7 +641,9 @@ export function createPendingRecordingStore({
         return false;
       }
 
-      if (!deleteFiles('pendingRecordingStore.discard')) {
+      // On failure the card stays so the user can try again; the marker makes sure the next
+      // launch deletes the recording they asked to discard instead of offering it again.
+      if (!removeFiles('pendingRecordingStore.discard')) {
         return false;
       }
 

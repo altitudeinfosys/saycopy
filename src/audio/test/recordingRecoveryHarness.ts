@@ -65,8 +65,9 @@ export function createRecordingRecoveryHarness() {
     return session;
   });
   const deleteTemporaryAudio = jest.fn(async () => undefined);
+  const readRecordedAudio = jest.fn(async () => SYNTHETIC_AUDIO);
   const recordingController = createAudioRecordingController({
-    audioFileReader: { readBase64: jest.fn(async () => SYNTHETIC_AUDIO) },
+    audioFileReader: { readBase64: readRecordedAudio },
     nativeRecorder: {
       requestRecordingPermission: jest.fn(async () => ({ granted: true })),
       startRecording,
@@ -86,12 +87,11 @@ export function createRecordingRecoveryHarness() {
       details: Parameters<typeof pendingRecordingStore.retain>[1],
     ): Promise<void> {
       fileSystem.addRecordedFile(SYNTHETIC_RECORDED_URI, SYNTHETIC_AUDIO);
-      await pendingRecordingStore.retain(
-        { uri: SYNTHETIC_RECORDED_URI, base64Audio: SYNTHETIC_AUDIO, format: 'm4a' },
-        details,
-      );
+      await pendingRecordingStore.retain({ uri: SYNTHETIC_RECORDED_URI }, details);
     },
     pendingRecordingStore,
+    /** Reads a recorded file into memory. Interruptions must not need it. */
+    readRecordedAudio,
     recordingController,
     session,
     startRecording,

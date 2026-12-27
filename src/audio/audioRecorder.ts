@@ -111,9 +111,27 @@ export type StoppedAudioProcessor = (
   audio: FlowAudioInput,
 ) => Promise<StoppedAudioDisposition | void>;
 
+/** A finished recording that is still only a file: its audio has not been read into memory. */
+export type StoppedRecordingFile = {
+  readonly uri: string;
+  readonly durationMs?: number;
+};
+
+export type RecordingInterruptionHandler = (
+  recording: StoppedRecordingFile,
+) => Promise<StoppedAudioDisposition | void>;
+
 export type AudioRecordingController = {
   readonly cancel: () => Promise<void>;
   readonly getState: () => AudioRecordingState;
+  /**
+   * Ends a recording that cannot continue (the app left the foreground, its screen closed) and
+   * hands the file to `keep` without reading it. Reading up to three minutes of audio into
+   * memory only to keep the file would cost time the system may not grant, and a failed read
+   * must not delete a recording that is otherwise intact. Does nothing when no recording is
+   * waiting; a recording that is already being processed is left alone.
+   */
+  readonly interrupt: (keep: RecordingInterruptionHandler) => Promise<void>;
   readonly processStoppedAudio: (processor: StoppedAudioProcessor) => Promise<void>;
   readonly start: () => Promise<void>;
   readonly stop: () => Promise<FlowAudioInput>;
@@ -205,6 +223,7 @@ export function createAudioRecordingController({
   let session: NativeAudioRecordingSession | undefined;
   let maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
   let cancelPromise: Promise<void> | undefined;
+  let interruptPromise: Promise<void> | undefined;
   let processingPromise: Promise<void> | undefined;
   let startPromise: Promise<void> | undefined;
   let stopPromise: Promise<FlowAudioInput> | undefined;
@@ -230,6 +249,10 @@ export function createAudioRecordingController({
 
     if (stopPromise) {
       return stopPromise;
+    }
+
+    if (interruptPromise) {
+      throw new AudioRecorderError('recording_not_started', 'Recording was interrupted.');
     }
 
     if (!session || state.status !== 'recording') {
@@ -302,6 +325,125 @@ export function createAudioRecordingController({
     } catch (error) {
       reportError(error, 'audioRecorder.stopAndCleanupSession');
       await cleanupReference(temporaryAudio, fallbackReference);
+    }
+  }
+
+  async function processStoppedAudio(processor: StoppedAudioProcessor): Promise<void> {
+    // A manual stop and the 3 minute timer can both ask to process the same recording. Only
+    // the first request runs; the second joins it instead of sending the audio twice.
+    if (processingPromise) {
+      return processingPromise;
+    }
+
+    if (state.status !== 'stopped' || !state.audio) {
+      throw new AudioRecorderError('recording_not_started', 'No stopped recording to process.');
+    }
+
+    const operationGeneration = transitionGeneration;
+    const audio = state.audio;
+    const stopReason = state.stopReason;
+    emit({ audio, status: 'processing', stopReason });
+
+    const run = (async () => {
+      try {
+        const disposition = await processor(audio);
+        if (operationGeneration !== transitionGeneration) {
+          return;
+        }
+
+        if (disposition === 'retained') {
+          emit({ status: 'idle' });
+          return;
+        }
+
+        await cleanupStoppedAudio(audio);
+        if (operationGeneration !== transitionGeneration) {
+          return;
+        }
+
+        emit({ status: 'stopped' });
+      } catch (error) {
+        reportError(error, 'audioRecorder.processStoppedAudio');
+        if (operationGeneration !== transitionGeneration) {
+          throw error;
+        }
+
+        await cleanupStoppedAudio(audio);
+        emit({ error, status: 'failed' });
+        throw error;
+      }
+    })();
+    const release = () => {
+      if (processingPromise === run) {
+        processingPromise = undefined;
+      }
+    };
+
+    processingPromise = run;
+    run.then(release, release);
+
+    return run;
+  }
+
+  /** Stops the native recorder and hands the file on untouched. */
+  async function stopSessionWithoutReading(
+    activeSession: NativeAudioRecordingSession,
+    keep: RecordingInterruptionHandler,
+  ) {
+    const operationGeneration = transitionGeneration;
+    const fallbackReference = activeSession.getTemporaryFileReference?.();
+    clearMaxDurationTimer();
+    session = undefined;
+    emit({ status: 'stopping' });
+
+    let recording: StoppedRecordingFile;
+
+    try {
+      const stoppedRecording = await activeSession.stop();
+      const uri = stoppedRecording.uri ?? fallbackReference?.uri;
+
+      if (!uri) {
+        throw new AudioRecorderError('recording_unavailable', 'Recording did not return audio.');
+      }
+
+      recording = {
+        uri,
+        ...(stoppedRecording.durationMs !== undefined
+          ? { durationMs: stoppedRecording.durationMs }
+          : {}),
+      };
+    } catch (error) {
+      reportError(error, 'audioRecorder.interrupt');
+      await cleanupReference(temporaryAudio, fallbackReference);
+
+      if (operationGeneration === transitionGeneration) {
+        emit({ error: normalizeRecordingError(error), status: 'failed' });
+      }
+
+      return;
+    }
+
+    if (operationGeneration !== transitionGeneration) {
+      // Cancelled while stopping: the user asked for the recording to be deleted.
+      await cleanupReference(temporaryAudio, recording);
+      return;
+    }
+
+    let disposition: StoppedAudioDisposition | void;
+
+    try {
+      disposition = await keep(recording);
+    } catch (error) {
+      reportError(error, 'audioRecorder.interrupt');
+      disposition = undefined;
+    }
+
+    if (disposition !== 'retained') {
+      await cleanupReference(temporaryAudio, recording);
+    }
+
+    if (operationGeneration === transitionGeneration) {
+      emit({ status: 'idle' });
     }
   }
 
@@ -393,62 +535,50 @@ export function createAudioRecordingController({
     getState() {
       return state;
     },
-    async processStoppedAudio(processor) {
-      // A manual stop and the 3 minute timer can both ask to process the same recording. Only
-      // the first request runs; the second joins it instead of sending the audio twice.
-      if (processingPromise) {
-        return processingPromise;
+    async interrupt(keep) {
+      if (interruptPromise) {
+        return interruptPromise;
       }
 
-      if (state.status !== 'stopped' || !state.audio) {
-        throw new AudioRecorderError('recording_not_started', 'No stopped recording to process.');
+      if (cancelPromise || processingPromise) {
+        return;
       }
-
-      const operationGeneration = transitionGeneration;
-      const audio = state.audio;
-      const stopReason = state.stopReason;
-      emit({ audio, status: 'processing', stopReason });
 
       const run = (async () => {
-        try {
-          const disposition = await processor(audio);
-          if (operationGeneration !== transitionGeneration) {
+        if (stopPromise) {
+          // A normal stop is already reading the audio. Let it finish, then keep its result.
+          try {
+            await stopPromise;
+          } catch (error) {
+            // The stop path reported this and cleaned up; nothing is left to keep.
+            reportError(error, 'audioRecorder.interrupt');
             return;
           }
+        } else if (state.status === 'recording' && session) {
+          await stopSessionWithoutReading(session, keep);
+          return;
+        }
 
-          if (disposition === 'retained') {
-            emit({ status: 'idle' });
-            return;
-          }
+        if (state.status === 'stopped' && state.audio?.uri && !processingPromise) {
+          const { durationMs, uri } = state.audio;
 
-          await cleanupStoppedAudio(audio);
-          if (operationGeneration !== transitionGeneration) {
-            return;
-          }
-
-          emit({ status: 'stopped' });
-        } catch (error) {
-          reportError(error, 'audioRecorder.processStoppedAudio');
-          if (operationGeneration !== transitionGeneration) {
-            throw error;
-          }
-
-          await cleanupStoppedAudio(audio);
-          emit({ error, status: 'failed' });
-          throw error;
+          await processStoppedAudio(() =>
+            keep({ uri, ...(durationMs !== undefined ? { durationMs } : {}) }),
+          );
         }
       })();
       const release = () => {
-        if (processingPromise === run) {
-          processingPromise = undefined;
+        if (interruptPromise === run) {
+          interruptPromise = undefined;
         }
       };
 
-      processingPromise = run;
+      interruptPromise = run;
       run.then(release, release);
 
       return run;
     },
+    processStoppedAudio,
     async start() {
       if (startPromise) {
         return startPromise;

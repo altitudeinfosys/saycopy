@@ -17,7 +17,7 @@ SayCopy is a privacy-conscious mobile app for recording, transcribing, translati
 
 ## Privacy model
 
-SayCopy does not ship with a shared OpenRouter key. Users provide their own key, which is stored in the platform secure store. Audio is sent to OpenRouter only when a user starts a transcription or translation flow. Recording files are deleted after a successful transcription on a best-effort basis. A recording that could not be transcribed is kept in the app's private cache, one at a time, until it is transcribed or discarded, or for at most 24 hours. Saved text remains in the local application database.
+SayCopy does not ship with a shared OpenRouter key. Users provide their own key, which is stored in the platform secure store. Audio is sent to OpenRouter only when a user starts a transcription or translation flow. Recording files are deleted after a successful transcription on a best-effort basis. A recording is held in the app's private cache while it is being sent, and one that could not be transcribed or was interrupted is kept there, one at a time, until it is transcribed or discarded, or for at most 24 hours. Saved text remains in the local application database.
 
 Review the public [privacy page](https://saycopy.app/privacy) and the source before using the app with sensitive material. Never include real API keys, recordings, transcripts, or personal data in issues or pull requests.
 

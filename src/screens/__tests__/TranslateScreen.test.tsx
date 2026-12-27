@@ -29,6 +29,7 @@ function createRecordingController(): AudioRecordingController & {
   return {
     cancel: jest.fn(async () => setState({ status: 'idle' })),
     getState: () => state,
+    interrupt: jest.fn(async () => setState({ status: 'idle' })),
     processStoppedAudio: jest.fn(async (processor) => {
       setState({ audio, status: 'processing' });
       await processor(audio);
@@ -216,10 +217,11 @@ describe('TranslateScreen', () => {
         '¿Dónde está la estación?',
       );
     });
-    expect(processors.transcribe).toHaveBeenCalledWith(
+    // Speech that has been sent is never cancelled, so no cancellation check is passed along.
+    expect(processors.transcribe).toHaveBeenCalledTimes(1);
+    expect(processors.transcribe.mock.calls[0]).toEqual([
       expect.objectContaining({ sourceLanguageId: 'english' }),
-      expect.anything(),
-    );
+    ]);
     expect(processors.translate).not.toHaveBeenCalled();
   });
 

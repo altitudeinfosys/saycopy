@@ -9,13 +9,17 @@ import {
 } from '../../audio/test/recordingRecoveryHarness';
 import { createAppError } from '../../domain/errors';
 import type { HistoryItem } from '../../domain/history';
-import type { TranscriptionFlowResult } from '../../flows/transcriptionFlow';
+import {
+  HISTORY_SAVE_FAILED_MESSAGE,
+  type TranscriptionFlowResult,
+} from '../../flows/transcriptionFlow';
 import type { TranscriptionProvider, TranslationProvider } from '../../flows/types';
 import { configureErrorReporting } from '../../observability/errorReporting';
 import {
   createRecordFlowProcessors,
   type RecordFlowProcessors,
 } from '../../runtime/appDependencies';
+import { createSpeechResultInbox } from '../../runtime/speechResultInbox';
 import type { HistoryRepository } from '../../storage/sqlite/historyRepository';
 import RecordScreen from '../RecordScreen';
 
@@ -468,6 +472,8 @@ describe('RecordScreen recording recovery', () => {
     expect(harness.recordingController.getState()).toEqual({ status: 'idle' });
     // Leaving the tab never sends anything on the user's behalf.
     expect(runTranscription).not.toHaveBeenCalled();
+    // The file is moved, not read into memory, so a large clip cannot fail to be kept.
+    expect(harness.readRecordedAudio).not.toHaveBeenCalled();
 
     render(
       <RecordScreen
@@ -562,12 +568,13 @@ describe('RecordScreen recording recovery', () => {
     expect(harness.session.stop).toHaveBeenCalledTimes(1);
     expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
     expect(runTranscription).not.toHaveBeenCalled();
+    expect(harness.readRecordedAudio).not.toHaveBeenCalled();
   });
 
-  it('removes a kept recording that passed the retention limit when the app returns', async () => {
-    const appState = captureAppStateListener();
+  it('removes a kept recording that passed the retention limit when the tab is opened', async () => {
     const harness = createHarness();
     await harness.keepRecording({ origin: 'transcribe', reason: 'uncertain' });
+    harness.advanceTime(PENDING_RECORDING_MAX_AGE_MS);
 
     render(
       <RecordScreen
@@ -576,17 +583,395 @@ describe('RecordScreen recording recovery', () => {
         recordingController={harness.recordingController}
       />,
     );
-    expect(await screen.findByText('Recording kept on this device')).toBeTruthy();
 
-    harness.advanceTime(PENDING_RECORDING_MAX_AGE_MS);
+    expect(await screen.findByRole('button', { name: 'Tap to record' })).toBeTruthy();
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+  });
+
+  it('keeps the recording on the device before the first request is sent', async () => {
+    const harness = createHarness();
+    const transcriptionDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription().mockImplementation(
+      () => transcriptionDeferred.promise,
+    );
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    await recordAndStop();
+    await waitFor(() => {
+      expect(runTranscription).toHaveBeenCalledTimes(1);
+    });
+
+    // If the app died here, the next launch would find the recording marked as possibly sent.
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(JSON.parse(harness.fileSystem.getRetainedMetadata() ?? '{}')).toMatchObject({
+      origin: 'transcribe',
+      reason: 'uncertain',
+    });
+    // While it is in flight there is nothing to decide, so no card is offered.
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+
     await act(async () => {
-      appState.emit('active');
+      transcriptionDeferred.resolve(createSuccessResult());
       await flushMicrotasks();
     });
 
-    expect(screen.queryByText('Recording kept on this device')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Tap to record' })).toBeTruthy();
+    expect(await screen.findByText('Saved to history')).toBeTruthy();
     expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(harness.fileSystem.getRetainedMetadata()).toBeNull();
+  });
+
+  it('shows a result that finished while the tab was closed, once, when the tab returns', async () => {
+    const harness = createHarness();
+    const speechResultInbox = createSpeechResultInbox();
+    const transcriptionDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription().mockImplementation(
+      () => transcriptionDeferred.promise,
+    );
+    const recordFlowProcessors = createProcessors(runTranscription);
+    const renderScreen = () =>
+      render(
+        <RecordScreen
+          pendingRecordingStore={harness.pendingRecordingStore}
+          recordFlowProcessors={recordFlowProcessors}
+          recordingController={harness.recordingController}
+          speechResultInbox={speechResultInbox}
+        />,
+      );
+
+    const firstVisit = renderScreen();
+    await recordAndStop();
+    await screen.findByLabelText('Transcribing your recording');
+    firstVisit.unmount();
+
+    await act(async () => {
+      transcriptionDeferred.resolve(createSuccessResult('Finished while away.'));
+      await flushMicrotasks();
+    });
+
+    // Paid once, saved once, and nothing left to send again.
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+    expect(harness.pendingRecordingStore.getState()).toEqual({ pending: null, sendingOrigin: null });
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+
+    const secondVisit = renderScreen();
+    expect(await screen.findByText('Saved to history')).toBeTruthy();
+    expect(screen.getByTestId('result-editor').props.value).toBe('Finished while away.');
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+
+    // The result is handed over once; a later visit starts clean.
+    secondVisit.unmount();
+    renderScreen();
+    expect(await screen.findByRole('button', { name: 'Tap to record' })).toBeTruthy();
+    expect(screen.queryByTestId('result-editor')).toBeNull();
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+  });
+
+  it('finishes a Try again that was running when the tab closed instead of offering Send again', async () => {
+    const harness = createHarness();
+    const speechResultInbox = createSpeechResultInbox();
+    const retryDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription()
+      .mockRejectedValueOnce(paymentError)
+      .mockImplementationOnce(() => retryDeferred.promise);
+    const recordFlowProcessors = createProcessors(runTranscription);
+    const renderScreen = () =>
+      render(
+        <RecordScreen
+          pendingRecordingStore={harness.pendingRecordingStore}
+          recordFlowProcessors={recordFlowProcessors}
+          recordingController={harness.recordingController}
+          speechResultInbox={speechResultInbox}
+        />,
+      );
+
+    const firstVisit = renderScreen();
+    await recordAndStop();
+    fireEvent.press(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(runTranscription).toHaveBeenCalledTimes(2);
+    });
+    // The recorder is idle during a retry; only the store knows a request is running.
+    expect(harness.recordingController.getState()).toEqual({ status: 'idle' });
+    expect(harness.pendingRecordingStore.getState().sendingOrigin).toBe('transcribe');
+
+    firstVisit.unmount();
+    await act(async () => {
+      retryDeferred.resolve(createSuccessResult('Paid retry transcript.'));
+      await flushMicrotasks();
+    });
+
+    expect(harness.pendingRecordingStore.getState()).toEqual({ pending: null, sendingOrigin: null });
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(harness.fileSystem.getRetainedMetadata()).toBeNull();
+
+    renderScreen();
+    expect(await screen.findByText('Saved to history')).toBeTruthy();
+    expect(screen.getByTestId('result-editor').props.value).toBe('Paid retry transcript.');
+    expect(screen.queryByRole('button', { name: 'Send again' })).toBeNull();
+    expect(runTranscription).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the recording when a Try again fails after the tab closed', async () => {
+    const harness = createHarness();
+    const speechResultInbox = createSpeechResultInbox();
+    const retryDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription()
+      .mockRejectedValueOnce(paymentError)
+      .mockImplementationOnce(() => retryDeferred.promise);
+    const recordFlowProcessors = createProcessors(runTranscription);
+    const renderScreen = () =>
+      render(
+        <RecordScreen
+          pendingRecordingStore={harness.pendingRecordingStore}
+          recordFlowProcessors={recordFlowProcessors}
+          recordingController={harness.recordingController}
+          speechResultInbox={speechResultInbox}
+        />,
+      );
+
+    const firstVisit = renderScreen();
+    await recordAndStop();
+    fireEvent.press(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(runTranscription).toHaveBeenCalledTimes(2);
+    });
+    firstVisit.unmount();
+
+    await act(async () => {
+      retryDeferred.reject(networkError);
+      await flushMicrotasks();
+    });
+
+    renderScreen();
+    expect(await screen.findByRole('button', { name: 'Send again' })).toBeTruthy();
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(speechResultInbox.takeTranscription()).toBeNull();
+  });
+
+  it('shows the transcript when it could not be saved to history, without offering Send again', async () => {
+    const harness = createHarness();
+    const runTranscription = createRunTranscription().mockResolvedValue({
+      status: 'history_save_failed',
+      transcript: 'Paid but unsaved transcript.',
+      notice: { code: 'history_save_failed', message: HISTORY_SAVE_FAILED_MESSAGE },
+    });
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    await recordAndStop();
+
+    expect(await screen.findByText(HISTORY_SAVE_FAILED_MESSAGE)).toBeTruthy();
+    expect(screen.getByTestId('result-editor').props.value).toBe('Paid but unsaved transcript.');
+    // It is not in History, so the screen must not say it is.
+    expect(screen.queryByText('Saved to history')).toBeNull();
+    // The request succeeded: sending it again would only be charged again.
+    expect(screen.queryByText('Recording kept on this device')).toBeNull();
+    expect(harness.pendingRecordingStore.getState().pending).toBeNull();
+    expect(harness.fileSystem.getRetainedAudio()).toBeNull();
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an unsaved transcript for the returning tab when the history save fails while away', async () => {
+    const harness = createHarness();
+    const speechResultInbox = createSpeechResultInbox();
+    const transcriptionDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription().mockImplementation(
+      () => transcriptionDeferred.promise,
+    );
+    const recordFlowProcessors = createProcessors(runTranscription);
+    const renderScreen = () =>
+      render(
+        <RecordScreen
+          pendingRecordingStore={harness.pendingRecordingStore}
+          recordFlowProcessors={recordFlowProcessors}
+          recordingController={harness.recordingController}
+          speechResultInbox={speechResultInbox}
+        />,
+      );
+
+    const firstVisit = renderScreen();
+    await recordAndStop();
+    await screen.findByLabelText('Transcribing your recording');
+    firstVisit.unmount();
+    await act(async () => {
+      transcriptionDeferred.resolve({
+        status: 'history_save_failed',
+        transcript: 'Unsaved while away.',
+        notice: { code: 'history_save_failed', message: HISTORY_SAVE_FAILED_MESSAGE },
+      });
+      await flushMicrotasks();
+    });
+
+    renderScreen();
+    expect(await screen.findByText(HISTORY_SAVE_FAILED_MESSAGE)).toBeTruthy();
+    expect(screen.getByTestId('result-editor').props.value).toBe('Unsaved while away.');
+    expect(screen.queryByText('Saved to history')).toBeNull();
+  });
+
+  it('keeps the recording when an unsaved transcript has no screen or inbox to go to', async () => {
+    const harness = createHarness();
+    const transcriptionDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription().mockImplementation(
+      () => transcriptionDeferred.promise,
+    );
+
+    const firstVisit = render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    await recordAndStop();
+    await screen.findByLabelText('Transcribing your recording');
+    firstVisit.unmount();
+    await act(async () => {
+      transcriptionDeferred.resolve({
+        status: 'history_save_failed',
+        transcript: 'Nowhere to show this.',
+        notice: { code: 'history_save_failed', message: HISTORY_SAVE_FAILED_MESSAGE },
+      });
+      await flushMicrotasks();
+    });
+
+    expect(harness.pendingRecordingStore.getState().pending).toMatchObject({
+      origin: 'transcribe',
+      reason: 'uncertain',
+    });
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+  });
+
+  it('locks Send and Discard while the kept recording is being sent', async () => {
+    const harness = createHarness();
+    const retryDeferred = createDeferred<TranscriptionFlowResult>();
+    const runTranscription = createRunTranscription()
+      .mockRejectedValueOnce(networkError)
+      .mockImplementationOnce(() => retryDeferred.promise);
+    const discard = jest.spyOn(harness.pendingRecordingStore, 'discard');
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    await recordAndStop();
+    fireEvent.press(await screen.findByRole('button', { name: 'Send again' }));
+    await waitFor(() => {
+      expect(runTranscription).toHaveBeenCalledTimes(2);
+    });
+
+    const sendButton = screen.getByRole('button', { name: 'Send again' });
+    const discardButton = screen.getByRole('button', { name: 'Discard recording' });
+    expect(sendButton.props.accessibilityState).toEqual({ disabled: true });
+    expect(discardButton.props.accessibilityState).toEqual({ disabled: true });
+    fireEvent.press(sendButton);
+    fireEvent.press(discardButton);
+
+    // One request in flight, and the file it is uploading is still there.
+    expect(runTranscription).toHaveBeenCalledTimes(2);
+    expect(discard).not.toHaveBeenCalled();
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+
+    await act(async () => {
+      retryDeferred.resolve(createSuccessResult());
+      await flushMicrotasks();
+    });
+    expect(await screen.findByText('Saved to history')).toBeTruthy();
+  });
+
+  it('sends nothing when the kept recording cannot be marked as in flight', async () => {
+    const harness = createHarness();
+    const runTranscription = createRunTranscription().mockRejectedValueOnce(missingTokenError);
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={harness.recordingController}
+      />,
+    );
+    await recordAndStop();
+    const tryAgain = await screen.findByRole('button', { name: 'Try again' });
+
+    harness.fileSystem.failNext('writeMetadata');
+    fireEvent.press(tryAgain);
+
+    expect(
+      await screen.findByText(
+        'Could not get the recording ready to send. Nothing was sent to OpenRouter. Try again.',
+      ),
+    ).toBeTruthy();
+    // Without the durable "may have been sent" mark, a crash would hide a paid request.
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(harness.fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    expect(JSON.parse(harness.fileSystem.getRetainedMetadata() ?? '{}')).toMatchObject({
+      reason: 'not_sent',
+    });
+  });
+
+  it('does not report a finished recording as an error when a late Stop finds nothing to do', async () => {
+    const capture = jest.fn();
+    configureErrorReporting(capture);
+    const harness = createHarness();
+    const stopGate = createDeferred<void>();
+    const lateStopController = {
+      ...harness.recordingController,
+      stop: async () => {
+        const audio = await harness.recordingController.stop();
+        await stopGate.promise;
+
+        return audio;
+      },
+    };
+    const runTranscription = createRunTranscription().mockRejectedValue(missingTokenError);
+
+    render(
+      <RecordScreen
+        pendingRecordingStore={harness.pendingRecordingStore}
+        recordFlowProcessors={createProcessors(runTranscription)}
+        recordingController={lateStopController}
+      />,
+    );
+    fireEvent.press(screen.getByRole('button', { name: 'Tap to record' }));
+    const stopButton = await screen.findByRole('button', { name: 'Stop recording' });
+
+    await act(async () => {
+      harness.timer.fire();
+      fireEvent.press(stopButton);
+      await flushMicrotasks();
+    });
+    // The automatic stop already failed fast and kept the recording.
+    expect(await screen.findByText('Recording kept on this device')).toBeTruthy();
+
+    await act(async () => {
+      stopGate.resolve();
+      await flushMicrotasks();
+    });
+
+    expect(screen.queryByText('No stopped recording to process.')).toBeNull();
+    expect(runTranscription).toHaveBeenCalledTimes(1);
+    expect(
+      capture.mock.calls.filter(([, diagnostics]) =>
+        ['RecordScreen.processStoppedRecording', 'RecordScreen.handleRecordPress'].includes(
+          diagnostics.operation,
+        ),
+      ),
+    ).toEqual([]);
   });
 
   it('does not open the microphone when no OpenRouter token is saved', async () => {

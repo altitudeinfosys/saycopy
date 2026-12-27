@@ -23,6 +23,12 @@ function createDeferred<T>() {
   return { promise, reject, resolve };
 }
 
+async function flushMicrotasks(count = 20): Promise<void> {
+  for (let index = 0; index < count; index += 1) {
+    await Promise.resolve();
+  }
+}
+
 function createRecordedAudio(uri = RECORDED_URI): FlowAudioInput {
   return { uri, base64Audio: SYNTHETIC_AUDIO, format: 'm4a', durationMs: 4200 };
 }
@@ -171,10 +177,7 @@ describe('pending recording store', () => {
       const { store } = createHarness();
 
       await expect(
-        store.retain(
-          { base64Audio: SYNTHETIC_AUDIO, format: 'm4a' },
-          { origin: 'transcribe', reason: 'not_sent' },
-        ),
+        store.retain({ durationMs: 1200 }, { origin: 'transcribe', reason: 'not_sent' }),
       ).resolves.toBe(false);
       expect(store.getState().pending).toBeNull();
     });
@@ -296,22 +299,73 @@ describe('pending recording store', () => {
   });
 
   describe('first send of a recorded clip', () => {
-    it('reports a successful send without keeping anything', async () => {
+    it('moves the clip into the slot, marked uncertain, before the request leaves', async () => {
       const { fileSystem, store } = createHarness();
-      const send = jest.fn(async () => undefined);
+      const sendDeferred = createDeferred<void>();
+      const send = jest.fn(() => sendDeferred.promise);
       const states: (string | null)[] = [];
       store.subscribe(() => states.push(store.getState().sendingOrigin));
 
-      await expect(
-        store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send }),
-      ).resolves.toEqual({ status: 'sent' });
+      const sending = store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send });
+      await flushMicrotasks();
 
+      // While the request is in flight the recording is already safe on disk.
       expect(send).toHaveBeenCalledTimes(1);
+      expect(send.mock.calls[0]).toEqual([
+        {
+          uri: fileSystem.getAudioUri(),
+          base64Audio: SYNTHETIC_AUDIO,
+          format: 'm4a',
+          durationMs: 4200,
+        },
+      ]);
+      expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(false);
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toEqual({
+        version: 1,
+        origin: 'transcribe',
+        reason: 'uncertain',
+        retainedAt: START_TIME,
+        durationMs: 4200,
+      });
+      // Nothing is offered while the first attempt is still running.
+      expect(store.getState()).toEqual({ pending: null, sendingOrigin: 'transcribe' });
+
+      sendDeferred.resolve();
+      await expect(sending).resolves.toEqual({ status: 'sent' });
+
       expect(states).toEqual(['transcribe', null]);
-      expect(store.getState().pending).toBeNull();
-      // The recorder still owns and deletes the temp file after a success.
-      expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(true);
+      expect(store.getState()).toEqual({ pending: null, sendingOrigin: null });
       expect(fileSystem.getRetainedAudio()).toBeNull();
+      expect(fileSystem.getRetainedMetadata()).toBeNull();
+    });
+
+    it('recovers the clip as uncertain when the app dies during the first send', async () => {
+      const { fileSystem, store } = createHarness();
+
+      // Never settles: the process is killed mid-upload.
+      void store.sendRecorded(createRecordedAudio(), {
+        origin: 'translate',
+        send: () => new Promise<void>(() => undefined),
+      });
+      await flushMicrotasks();
+
+      const nextLaunch = createPendingRecordingStore({
+        fileSystem,
+        now: () => START_TIME + 5_000,
+      });
+      nextLaunch.restore();
+
+      expect(nextLaunch.getState().pending).toEqual({
+        origin: 'translate',
+        reason: 'uncertain',
+        retainedAt: START_TIME,
+        expiresAt: START_TIME + PENDING_RECORDING_MAX_AGE_MS,
+        durationMs: 4200,
+      });
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      // No copy is left outside the slot where the retention limit could not reach it.
+      expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(false);
     });
 
     it.each([
@@ -334,6 +388,26 @@ describe('pending recording store', () => {
         sendingOrigin: null,
       });
       expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      // The disk says the same thing the user is told.
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({ reason });
+    });
+
+    it('leaves the disk saying uncertain when the failure cannot be written down', async () => {
+      const { fileSystem, store } = createHarness();
+
+      await store.sendRecorded(createRecordedAudio(), {
+        origin: 'transcribe',
+        send: async () => {
+          fileSystem.failNext('writeMetadata');
+          throw missingTokenError;
+        },
+      });
+
+      expect(store.getState().pending).toMatchObject({ reason: 'not_sent' });
+      // After a crash the cautious reading is offered, never a wrongly reassuring one.
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({
+        reason: 'uncertain',
+      });
     });
 
     it('never shows or stores the text of an unclassified exception', async () => {
@@ -351,7 +425,7 @@ describe('pending recording store', () => {
       expect(fileSystem.getRetainedMetadata()).not.toContain('PRIVATE');
     });
 
-    it('leaves deletion to the recorder when the caller declines to keep the clip', async () => {
+    it('deletes the staged clip when the user cancelled on purpose', async () => {
       const { fileSystem, store } = createHarness();
 
       await expect(
@@ -364,11 +438,31 @@ describe('pending recording store', () => {
         }),
       ).resolves.toEqual({ status: 'failed', error: networkError });
 
-      expect(store.getState().pending).toBeNull();
-      expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(true);
+      expect(store.getState()).toEqual({ pending: null, sendingOrigin: null });
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+      expect(fileSystem.getRetainedMetadata()).toBeNull();
     });
 
-    it('falls back to a plain failure when the clip cannot be kept', async () => {
+    it('still sends when the clip cannot be staged, and leaves the file to the recorder', async () => {
+      const capture = jest.fn();
+      configureErrorReporting(capture);
+      const { fileSystem, store } = createHarness();
+      const send = jest.fn(async () => undefined);
+      fileSystem.failNext('moveAudioIntoPlace');
+
+      await expect(
+        store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send }),
+      ).resolves.toEqual({ status: 'sent' });
+
+      expect(send).toHaveBeenCalledWith(createRecordedAudio());
+      expect(fileSystem.hasRecordedFile(RECORDED_URI)).toBe(true);
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+      expect(capture.mock.calls.map(([, diagnostics]) => diagnostics.operation)).toEqual([
+        'pendingRecordingStore.stage',
+      ]);
+    });
+
+    it('falls back to a plain failure when the clip can be neither staged nor kept', async () => {
       const { fileSystem, store } = createHarness();
       fileSystem.failNext('moveAudioIntoPlace');
 
@@ -376,11 +470,120 @@ describe('pending recording store', () => {
         store.sendRecorded(createRecordedAudio(), {
           origin: 'transcribe',
           send: async () => {
+            fileSystem.failNext('moveAudioIntoPlace');
             throw networkError;
           },
         }),
       ).resolves.toEqual({ status: 'failed', error: networkError });
       expect(store.getState()).toEqual({ pending: null, sendingOrigin: null });
+    });
+
+    it('keeps the clip after a failure even when staging had not been possible', async () => {
+      const { fileSystem, store } = createHarness();
+      fileSystem.failNext('moveAudioIntoPlace');
+
+      await expect(
+        store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => {
+            throw missingTokenError;
+          },
+        }),
+      ).resolves.toEqual({ status: 'retained', error: missingTokenError });
+      expect(store.getState().pending).toMatchObject({ reason: 'not_sent' });
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+    });
+
+    it('offers nothing misleading when the staging note cannot be written and the app dies', async () => {
+      const { fileSystem, store } = createHarness();
+      const send = jest.fn(() => new Promise<void>(() => undefined));
+      fileSystem.failNext('writeMetadata');
+
+      void store.sendRecorded(createRecordedAudio(), { origin: 'transcribe', send });
+      await flushMicrotasks();
+      expect(send).toHaveBeenCalledTimes(1);
+
+      const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+      nextLaunch.restore();
+
+      // Audio without a note is deleted, never restored as "nothing was sent".
+      expect(nextLaunch.getState().pending).toBeNull();
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+    });
+
+    it('refuses a second send while one is running instead of sending both', async () => {
+      const { fileSystem, store } = createHarness();
+      const firstDeferred = createDeferred<void>();
+      const secondSend = jest.fn(async () => undefined);
+      fileSystem.addRecordedFile('file:///synthetic-cache/Audio/recording-2.m4a', 'SECOND');
+
+      const first = store.sendRecorded(createRecordedAudio(), {
+        origin: 'transcribe',
+        send: () => firstDeferred.promise,
+      });
+      await flushMicrotasks();
+
+      await expect(
+        store.sendRecorded(createRecordedAudio('file:///synthetic-cache/Audio/recording-2.m4a'), {
+          origin: 'translate',
+          send: secondSend,
+        }),
+      ).resolves.toMatchObject({ status: 'failed' });
+      expect(secondSend).not.toHaveBeenCalled();
+      // The first recording is untouched by the refused one.
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      expect(store.getState().sendingOrigin).toBe('transcribe');
+
+      firstDeferred.resolve();
+      await expect(first).resolves.toEqual({ status: 'sent' });
+    });
+
+    it('never overwrites a kept recording with a new one', async () => {
+      const { fileSystem, store } = createHarness();
+      await store.retain(createRecordedAudio(), { origin: 'translate', reason: 'rejected' });
+      fileSystem.addRecordedFile('file:///synthetic-cache/Audio/recording-2.m4a', 'SECOND');
+
+      await expect(
+        store.sendRecorded(createRecordedAudio('file:///synthetic-cache/Audio/recording-2.m4a'), {
+          origin: 'transcribe',
+          send: async () => {
+            throw networkError;
+          },
+        }),
+      ).resolves.toEqual({ status: 'failed', error: networkError });
+
+      expect(store.getState().pending).toMatchObject({ origin: 'translate', reason: 'rejected' });
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({
+        reason: 'rejected',
+      });
+    });
+
+    it('marks a sent clip as removed when its file cannot be deleted', async () => {
+      const { fileSystem, store } = createHarness();
+
+      await expect(
+        store.sendRecorded(createRecordedAudio(), {
+          origin: 'transcribe',
+          send: async () => {
+            fileSystem.failNext('deleteAll');
+          },
+        }),
+      ).resolves.toEqual({ status: 'sent' });
+
+      expect(store.getState().pending).toBeNull();
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toEqual({
+        version: 1,
+        status: 'removed',
+      });
+
+      const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+      nextLaunch.restore();
+
+      // Already transcribed: it is deleted, not offered for a second paid send.
+      expect(nextLaunch.getState().pending).toBeNull();
+      expect(fileSystem.getRetainedAudio()).toBeNull();
     });
   });
 
@@ -536,6 +739,62 @@ describe('pending recording store', () => {
       expect(capture.mock.calls.map(([, diagnostics]) => diagnostics.operation)).toEqual([
         'pendingRecordingStore.deleteSent',
       ]);
+      // The files are still there, but the note no longer describes a recording to offer.
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toEqual({
+        version: 1,
+        status: 'removed',
+      });
+
+      const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+      nextLaunch.restore();
+
+      // Without the note the next launch would offer "Send again" for a finished recording.
+      expect(nextLaunch.getState().pending).toBeNull();
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+      expect(fileSystem.getRetainedMetadata()).toBeNull();
+    });
+
+    it('tries the deletion again on the next retention check in the same session', async () => {
+      const { fileSystem, store } = await createHarnessWithPending();
+
+      await store.sendPending(async () => {
+        fileSystem.failNext('deleteAll');
+      });
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+
+      store.enforceRetention();
+
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+      expect(fileSystem.getRetainedMetadata()).toBeNull();
+    });
+
+    it('does not send when the unknown outcome cannot be written down first', async () => {
+      const capture = jest.fn();
+      configureErrorReporting(capture);
+      const { fileSystem, store } = await createHarnessWithPending();
+      const send = jest.fn(async () => undefined);
+      fileSystem.failNext('writeMetadata');
+
+      await expect(store.sendPending(send)).resolves.toEqual({ status: 'not_started' });
+
+      // Fail closed: a request sent now could crash with the disk still saying "never sent".
+      expect(send).not.toHaveBeenCalled();
+      expect(store.getState()).toMatchObject({
+        pending: { reason: 'not_sent', message: 'OpenRouter API token is required.' },
+        sendingOrigin: null,
+      });
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toMatchObject({
+        reason: 'not_sent',
+      });
+      expect(fileSystem.getRetainedAudio()).toBe(SYNTHETIC_AUDIO);
+      expect(capture.mock.calls.map(([, diagnostics]) => diagnostics.operation)).toEqual([
+        'pendingRecordingStore.markInFlight',
+      ]);
+
+      // Nothing is stuck: the next attempt goes through.
+      await expect(store.sendPending(send)).resolves.toEqual({ status: 'sent' });
+      expect(send).toHaveBeenCalledTimes(1);
     });
 
     it('does nothing when no recording is kept', async () => {
@@ -576,6 +835,72 @@ describe('pending recording store', () => {
       expect(store.discard()).toBe(true);
       expect(fileSystem.getRetainedAudio()).toBeNull();
     });
+
+    it('does not bring back a recording the user discarded when its file resisted deletion', async () => {
+      const { fileSystem, store } = createHarness();
+      await store.retain(createRecordedAudio(), { origin: 'transcribe', reason: 'uncertain' });
+      fileSystem.failNext('deleteAll');
+
+      expect(store.discard()).toBe(false);
+
+      const nextLaunch = createPendingRecordingStore({ fileSystem, now: () => START_TIME + 1 });
+      nextLaunch.restore();
+
+      expect(nextLaunch.getState().pending).toBeNull();
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+    });
+
+    it('can still send a recording whose discard failed, with the unknown outcome recorded', async () => {
+      const { fileSystem, store } = createHarness();
+      await store.retain(createRecordedAudio(), { origin: 'transcribe', reason: 'not_sent' });
+      fileSystem.failNext('deleteAll');
+      store.discard();
+      let metadataWhileSending: unknown;
+
+      await expect(
+        store.sendPending(async () => {
+          metadataWhileSending = JSON.parse(fileSystem.getRetainedMetadata() ?? '');
+        }),
+      ).resolves.toEqual({ status: 'sent' });
+
+      expect(metadataWhileSending).toMatchObject({ reason: 'uncertain', retainedAt: START_TIME });
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+    });
+  });
+
+  describe('retention clock', () => {
+    it('reports how long the kept recording has left', async () => {
+      const { advanceTime, store } = createHarness();
+
+      expect(store.getMsUntilExpiry()).toBeNull();
+
+      await store.retain({ uri: RECORDED_URI }, { origin: 'translate', reason: 'interrupted' });
+      expect(store.getMsUntilExpiry()).toBe(PENDING_RECORDING_MAX_AGE_MS);
+
+      advanceTime(PENDING_RECORDING_MAX_AGE_MS - 1_000);
+      expect(store.getMsUntilExpiry()).toBe(1_000);
+
+      advanceTime(60_000);
+      expect(store.getMsUntilExpiry()).toBe(0);
+    });
+
+    it('marks an expired recording as removed when its file cannot be deleted', async () => {
+      const { advanceTime, fileSystem, store } = createHarness();
+      await store.retain(createRecordedAudio(), { origin: 'transcribe', reason: 'rejected' });
+      advanceTime(PENDING_RECORDING_MAX_AGE_MS);
+      fileSystem.failNext('deleteAll');
+
+      store.enforceRetention();
+
+      expect(JSON.parse(fileSystem.getRetainedMetadata() ?? '')).toEqual({
+        version: 1,
+        status: 'removed',
+      });
+
+      store.enforceRetention();
+      expect(store.getState().pending).toBeNull();
+      expect(fileSystem.getRetainedAudio()).toBeNull();
+    });
   });
 
   it('reports handled failures with fixed labels only, never content', async () => {
@@ -588,6 +913,14 @@ describe('pending recording store', () => {
         new Error('sk-or-v1-secret PRIVATE TRANSCRIPT BASE64_PRIVATE_AUDIO clipboard text'),
         { payload: { text: 'PRIVATE TRANSCRIPT' }, uri: RECORDED_URI },
       );
+    const timeoutSend = jest.fn(async () => {
+      throw createAppError('timeout', 'OpenRouter request timed out.', {
+        provider: 'openrouter',
+        retryable: true,
+        delivery: 'uncertain',
+        cause: { httpStatus: 504, payload: 'PRIVATE TRANSCRIPT' },
+      });
+    });
 
     await store.sendRecorded(createRecordedAudio(), {
       origin: 'transcribe',
@@ -596,14 +929,12 @@ describe('pending recording store', () => {
       },
     });
     fileSystem.failNext('writeMetadata', createPrivateError());
-    await store.sendPending(async () => {
-      throw createAppError('timeout', 'OpenRouter request timed out.', {
-        provider: 'openrouter',
-        retryable: true,
-        delivery: 'uncertain',
-        cause: { httpStatus: 504, payload: 'PRIVATE TRANSCRIPT' },
-      });
-    });
+    await store.sendPending(timeoutSend);
+    expect(timeoutSend).not.toHaveBeenCalled();
+    await store.sendPending(timeoutSend);
+    fileSystem.failNext('deleteAll', createPrivateError());
+    fileSystem.failNext('writeMetadata', createPrivateError());
+    store.discard();
 
     const serialized = JSON.stringify(
       capture.mock.calls.map(([error, diagnostics]) => [error.message, diagnostics]),
@@ -620,6 +951,8 @@ describe('pending recording store', () => {
         delivery: 'uncertain',
         httpStatus: 504,
       },
+      { operation: 'pendingRecordingStore.discard', category: 'unknown' },
+      { operation: 'pendingRecordingStore.markRemoved', category: 'unknown' },
     ]);
   });
 });

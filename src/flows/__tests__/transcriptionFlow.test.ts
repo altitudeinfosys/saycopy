@@ -1,5 +1,11 @@
-import { runTranscriptionFlow } from '../transcriptionFlow';
+import {
+  HISTORY_SAVE_AND_CLEANUP_FAILED_MESSAGE,
+  HISTORY_SAVE_FAILED_MESSAGE,
+  runTranscriptionFlow,
+} from '../transcriptionFlow';
+import { StaleOpenRouterOperationError } from '../staleOperation';
 import { createAppError } from '../../domain/errors';
+import { configureErrorReporting } from '../../observability/errorReporting';
 
 describe('runTranscriptionFlow', () => {
   it('transcribes audio, cleans the transcript, auto-saves visible text, and cleans up temporary audio', async () => {
@@ -251,6 +257,102 @@ describe('runTranscriptionFlow', () => {
       status: 'success',
       transcript: '   ',
     });
+  });
+
+  it('hands back the paid transcript when it cannot be saved to history', async () => {
+    const capture = jest.fn();
+    configureErrorReporting(capture);
+
+    try {
+      const provider = {
+        transcribeAudio: jest.fn().mockResolvedValue({ text: 'raw paid words', modelId: 'stt' }),
+        cleanupTranscript: jest.fn().mockResolvedValue({ text: 'Paid words.', modelId: 'chat' }),
+      };
+      const historyRepository = {
+        createHistoryItem: jest
+          .fn()
+          .mockRejectedValue(new Error('SQLITE_FULL while saving "Paid words."')),
+      };
+
+      await expect(
+        runTranscriptionFlow(
+          { provider, historyRepository },
+          {
+            audio: { base64Audio: 'synthetic-audio', format: 'm4a' },
+            sourceLanguageId: 'english',
+            modelPresetId: 'balanced',
+            cleanupEnabled: true,
+          },
+        ),
+      ).resolves.toEqual({
+        status: 'history_save_failed',
+        transcript: 'Paid words.',
+        notice: {
+          code: 'history_save_failed',
+          message: HISTORY_SAVE_FAILED_MESSAGE,
+        },
+      });
+
+      // One paid request, and the storage failure is reported without the transcript.
+      expect(provider.transcribeAudio).toHaveBeenCalledTimes(1);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture.mock.calls[0][1]).toEqual({
+        operation: 'transcriptionFlow.createHistoryItem',
+        category: 'unknown',
+      });
+      expect(JSON.stringify(capture.mock.calls)).not.toMatch(/Paid words|SQLITE/);
+    } finally {
+      configureErrorReporting(undefined);
+    }
+  });
+
+  it('says so when both cleanup and the history save failed', async () => {
+    const provider = {
+      transcribeAudio: jest.fn().mockResolvedValue({ text: 'raw paid words', modelId: 'stt' }),
+      cleanupTranscript: jest.fn().mockRejectedValue(new Error('cleanup unavailable')),
+    };
+    const historyRepository = {
+      createHistoryItem: jest.fn().mockRejectedValue(new Error('disk full')),
+    };
+
+    await expect(
+      runTranscriptionFlow(
+        { provider, historyRepository },
+        {
+          audio: { base64Audio: 'synthetic-audio', format: 'm4a' },
+          sourceLanguageId: 'english',
+          modelPresetId: 'balanced',
+          cleanupEnabled: true,
+        },
+      ),
+    ).resolves.toMatchObject({
+      status: 'history_save_failed',
+      transcript: 'raw paid words',
+      notice: { message: HISTORY_SAVE_AND_CLEANUP_FAILED_MESSAGE },
+    });
+  });
+
+  it('still treats a cancelled operation as a cancellation, not a storage failure', async () => {
+    const provider = {
+      transcribeAudio: jest.fn().mockResolvedValue({ text: 'cancelled words', modelId: 'stt' }),
+      cleanupTranscript: jest.fn(),
+    };
+    const cancellation = new StaleOpenRouterOperationError();
+    const historyRepository = {
+      createHistoryItem: jest.fn().mockRejectedValue(cancellation),
+    };
+
+    await expect(
+      runTranscriptionFlow(
+        { provider, historyRepository },
+        {
+          audio: { base64Audio: 'synthetic-audio', format: 'm4a' },
+          sourceLanguageId: 'english',
+          modelPresetId: 'balanced',
+          cleanupEnabled: false,
+        },
+      ),
+    ).rejects.toBe(cancellation);
   });
 
   it('propagates sanitized provider errors without saving raw error payloads', async () => {

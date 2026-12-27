@@ -16,6 +16,7 @@ import {
   type AudioRecordingController,
   useExpoAudioRecordingController,
 } from './audio/audioRecorder';
+import { usePendingRecordingRetention } from './audio/usePendingRecordingRetention';
 import RecordScreen from './screens/RecordScreen';
 import HistoryScreen from './screens/HistoryScreen';
 import SettingsScreen from './screens/SettingsScreen';
@@ -52,12 +53,8 @@ export function AppShell({
   // screen would be released mid-recording before its audio could be kept.
   const deviceRecordingController = useExpoAudioRecordingController();
   const recordingController = injectedRecordingController ?? deviceRecordingController;
-  const { pendingRecordingStore } = dependencies;
-
-  useEffect(() => {
-    // Launch sweep: restore one valid kept recording and delete anything else left behind.
-    pendingRecordingStore.restore();
-  }, [pendingRecordingStore]);
+  // Retention is the app's job, not a screen's: it must hold on History and Settings too.
+  usePendingRecordingRetention(dependencies.pendingRecordingStore);
 
   useEffect(() => {
     if (activeTab === 'Transcribe') {
@@ -124,6 +121,7 @@ function renderActiveTab(
         recordFlowProcessors={dependencies.recordFlowProcessors}
         recordingController={recordingController}
         settingsRepository={dependencies.settingsRepository}
+        speechResultInbox={dependencies.speechResultInbox}
       />
     );
   }
@@ -136,6 +134,7 @@ function renderActiveTab(
         pendingRecordingStore={dependencies.pendingRecordingStore}
         recordingController={recordingController}
         settingsRepository={dependencies.settingsRepository}
+        speechResultInbox={dependencies.speechResultInbox}
         translateProcessors={dependencies.translateProcessors}
       />
     );

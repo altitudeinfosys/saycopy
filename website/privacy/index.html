@@ -36,7 +36,7 @@
 
     <main class="page-main shell" id="main">
       <header class="page-header">
-        <p class="eyebrow">Effective July 16, 2026</p>
+        <p class="eyebrow">Effective December 27, 2026</p>
         <h1>Privacy policy</h1>
         <p>
           SayCopy is designed without a SayCopy account or cloud history. This policy explains what
@@ -58,6 +58,12 @@
             <li>Your OpenRouter API key in the platform's secure device storage.</li>
             <li>Your app preferences and selected models.</li>
             <li>Your transcription and translation history in the app's local database.</li>
+            <li>
+              In updated SayCopy builds, at most one recording in the app's private cache: while it
+              is being sent for transcription, and afterwards only if it could not be transcribed
+              or was interrupted. It is kept for at most 24 hours, as described under
+              <a href="#recording-retention">Recordings kept on your device</a>.
+            </li>
           </ul>
           <p>
             SayCopy does not operate an account system or sync this information to a SayCopy server.
@@ -92,16 +98,32 @@
             zero-data-retention processing. If you enable input or output logging in your OpenRouter
             account, OpenRouter may retain that content under its account settings and policies.
           </p>
+          <h3 id="recording-retention">Recordings kept on your device</h3>
           <p>
             Recording files are deleted from the device after a successful transcription on a
-            best-effort basis. In updated SayCopy builds, a recording that could not be transcribed,
-            or that was interrupted before it was sent, is kept in the app's private cache on your
-            device so you can retry without recording again. SayCopy keeps one such recording at a
-            time. It stays on your device unless you choose to send it for transcription, and it is
-            not added to history. It is deleted when it is transcribed, when you tap
-            <strong>Discard recording</strong>, or automatically after 24 hours; an expired
-            recording is removed the next time SayCopy is opened or returns to the foreground. Your operating system may also clear the app's cache sooner.
-            The resulting text remains in local history until you delete it or remove the app.
+            best-effort basis. In updated SayCopy builds, a recording is placed in the app's private
+            cache on your device when you stop recording, before it is sent, so that it is not lost
+            if the connection drops or the app closes during the request. It is deleted as soon as
+            the transcription succeeds. A recording that could not be transcribed, or that was
+            interrupted before it was sent, stays there so you can retry without recording again.
+          </p>
+          <p>
+            SayCopy keeps one such recording at a time. It stays on your device unless you choose to
+            send it for transcription, it is not added to history, and it is not included in
+            diagnostics. It is deleted when it is transcribed, when you tap
+            <strong>Discard recording</strong>, or automatically after 24 hours. The 24-hour limit
+            is applied while SayCopy is open, and whenever SayCopy is opened or returns to the
+            foreground; SayCopy does not run in the background, so a recording that expires while
+            the app is closed is removed the next time you open it. If a file cannot be deleted at
+            that moment, SayCopy marks it so that it is not restored and tries again at the next of
+            those points. Your
+            operating system may also clear the app's cache sooner. Removing the app deletes the
+            recording.
+          </p>
+          <p>
+            The resulting text remains in local history until you delete it or remove the app. If
+            a finished transcription cannot be saved to history, SayCopy shows it on screen and
+            tells you it was not saved; it is then held only in memory until you copy it or leave.
           </p>
 
           <h2>Microphone permission</h2>
@@ -152,6 +174,10 @@
           <h2>Your choices</h2>
           <ul>
             <li>Delete individual history items within the app or remove the app and its local database.</li>
+            <li>
+              Tap <strong>Discard recording</strong> to delete a recording that SayCopy kept on your
+              device, or leave it to be deleted automatically after 24 hours.
+            </li>
             <li>Clear your OpenRouter key from SayCopy Settings.</li>
             <li>Revoke a key or manage usage limits in your OpenRouter account.</li>
             <li>Disable microphone access in your device Settings.</li>

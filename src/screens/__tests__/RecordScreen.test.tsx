@@ -130,6 +130,9 @@ function createInjectedRecordingController(input: {
       setState({ status: 'idle' });
     }),
     getState: () => state,
+    interrupt: jest.fn(async () => {
+      setState({ status: 'idle' });
+    }),
     processStoppedAudio: jest.fn(async (processor: StoppedAudioProcessor) => {
       setState({ audio, status: 'processing' });
       const disposition = await processor(audio);

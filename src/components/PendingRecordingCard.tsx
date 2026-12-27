@@ -22,6 +22,9 @@ export const MISSING_PROVIDER_KEY_MESSAGE =
 
 export const DISCARD_FAILED_MESSAGE = 'Could not delete the recording. Try again.';
 
+export const SEND_NOT_STARTED_MESSAGE =
+  'Could not get the recording ready to send. Nothing was sent to OpenRouter. Try again.';
+
 const ORIGIN_TAB_LABELS: Record<PendingRecordingOrigin, string> = {
   transcribe: 'Transcribe',
   translate: 'Translate',
