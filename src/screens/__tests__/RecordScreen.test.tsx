@@ -9,6 +9,7 @@ import {
   type AudioRecordingControllerTimer,
   AudioRecordingState,
   type NativeAudioRecordingSession,
+  type StoppedAudioProcessor,
 } from '../../audio/audioRecorder';
 import { createAppError } from '../../domain/errors';
 import type { HistoryItem, Tag } from '../../domain/history';
@@ -129,10 +130,10 @@ function createInjectedRecordingController(input: {
       setState({ status: 'idle' });
     }),
     getState: () => state,
-    processStoppedAudio: jest.fn(async (processor: (recordedAudio: typeof audio) => Promise<void>) => {
+    processStoppedAudio: jest.fn(async (processor: StoppedAudioProcessor) => {
       setState({ audio, status: 'processing' });
-      await processor(audio);
-      setState({ status: 'stopped' });
+      const disposition = await processor(audio);
+      setState(disposition === 'retained' ? { status: 'idle' } : { status: 'stopped' });
     }),
     start: jest.fn(async () => {
       setState({ status: 'requesting_permission' });
@@ -934,13 +935,13 @@ describe('RecordScreen', () => {
     expect(screen.queryByTestId('result-editor')).toBeNull();
   });
 
-  it('does not save a stale voice transcription after the screen closes', async () => {
+  it('finishes a running transcription and saves it once after the screen closes', async () => {
     const cleanupDeferred = createDeferred<FlowTextResult>();
     const recordingController = createInjectedRecordingController();
     const historyRepository = createHistoryRepositoryMock();
     const provider = createProviderMock({
       transcribeAudio: jest.fn(async () => ({
-        text: 'raw stale transcript',
+        text: 'raw transcript',
         modelId: 'openai/whisper-large-v3',
       })),
       cleanupTranscript: jest.fn(() => cleanupDeferred.promise),
@@ -967,18 +968,40 @@ describe('RecordScreen', () => {
       expect(provider.cleanupTranscript).toHaveBeenCalledTimes(1);
     });
 
+    // Leaving the tab is not a cancellation: the request was already sent and paid for.
     unmount();
+    expect(recordingController.cancel).not.toHaveBeenCalled();
 
     await act(async () => {
       cleanupDeferred.resolve({
-        text: 'Stale cleaned transcript.',
+        text: 'Cleaned transcript.',
         modelId: 'openai/gpt-4.1-mini',
       });
       await cleanupDeferred.promise;
       await flushMicrotasks();
     });
 
-    expect(historyRepository.createHistoryItem).not.toHaveBeenCalled();
+    expect(provider.transcribeAudio).toHaveBeenCalledTimes(1);
+    expect(historyRepository.createHistoryItem).toHaveBeenCalledTimes(1);
+    expect(historyRepository.createHistoryItem).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'transcribe', primaryText: 'Cleaned transcript.' }),
+    );
+    expect(recordingController.getState()).toEqual({ status: 'stopped' });
+  });
+
+  it('still cancels and cleans up when the screen closes without a running transcription', async () => {
+    const recordingController = createInjectedRecordingController();
+
+    const { unmount } = render(<RecordScreen recordingController={recordingController} />);
+
+    fireEvent.press(screen.getByRole('button', { name: 'Tap to record' }));
+    await waitFor(() => {
+      expect(recordingController.start).toHaveBeenCalledTimes(1);
+    });
+
+    unmount();
+
+    expect(recordingController.cancel).toHaveBeenCalledTimes(1);
   });
 
   it('copies the currently edited result text', async () => {

@@ -33,7 +33,7 @@ export function createOpenRouterProvider({
     if (modelId === 'microsoft/mai-transcribe-1.5' && input.audio.format === 'm4a') {
       throw createAppError('unknown',
         'MAI-Transcribe 1.5 cannot accept SayCopy’s M4A recordings. Choose Whisper Large V3 Turbo in Settings or select Auto-detect.',
-        { provider: 'openrouter', retryable: false });
+        { provider: 'openrouter', retryable: false, delivery: 'not_sent' });
     }
     const result = await client.requestTranscription(
       buildTranscriptionRequest({

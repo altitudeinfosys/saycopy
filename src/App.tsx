@@ -12,6 +12,10 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
+import {
+  type AudioRecordingController,
+  useExpoAudioRecordingController,
+} from './audio/audioRecorder';
 import RecordScreen from './screens/RecordScreen';
 import HistoryScreen from './screens/HistoryScreen';
 import SettingsScreen from './screens/SettingsScreen';
@@ -24,6 +28,8 @@ type AppTab = (typeof tabs)[number];
 
 type AppProps = {
   readonly dependencies?: AppDependencies;
+  /** Replaces the device recorder, so tests never open a microphone. */
+  readonly recordingController?: AudioRecordingController;
 };
 
 export default function App() {
@@ -36,9 +42,22 @@ export default function App() {
   );
 }
 
-export function AppShell({ dependencies: injectedDependencies }: AppProps = {}) {
+export function AppShell({
+  dependencies: injectedDependencies,
+  recordingController: injectedRecordingController,
+}: AppProps = {}) {
   const [activeTab, setActiveTab] = useState<AppTab>('Transcribe');
   const [dependencies] = useState(() => injectedDependencies ?? createAppDependencies());
+  // One recorder for the whole app: a tab change closes a screen, and a recorder owned by that
+  // screen would be released mid-recording before its audio could be kept.
+  const deviceRecordingController = useExpoAudioRecordingController();
+  const recordingController = injectedRecordingController ?? deviceRecordingController;
+  const { pendingRecordingStore } = dependencies;
+
+  useEffect(() => {
+    // Launch sweep: restore one valid kept recording and delete anything else left behind.
+    pendingRecordingStore.restore();
+  }, [pendingRecordingStore]);
 
   useEffect(() => {
     if (activeTab === 'Transcribe') {
@@ -61,7 +80,9 @@ export function AppShell({ dependencies: injectedDependencies }: AppProps = {}) 
           behavior={Platform.select({ android: 'height', ios: 'padding' })}
           style={styles.keyboardAvoidingContainer}
         >
-          <View style={styles.content}>{renderActiveTab(activeTab, dependencies)}</View>
+          <View style={styles.content}>
+            {renderActiveTab(activeTab, dependencies, recordingController)}
+          </View>
           <View accessibilityRole="tablist" style={styles.tabBar}>
             {tabs.map((tab) => (
               <Pressable
@@ -89,12 +110,19 @@ export function AppShell({ dependencies: injectedDependencies }: AppProps = {}) 
   );
 }
 
-function renderActiveTab(activeTab: AppTab, dependencies: AppDependencies) {
+function renderActiveTab(
+  activeTab: AppTab,
+  dependencies: AppDependencies,
+  recordingController: AudioRecordingController,
+) {
   if (activeTab === 'Transcribe') {
     return (
       <RecordScreen
         historyRepository={dependencies.historyRepository}
+        isProviderConfigured={dependencies.isProviderConfigured}
+        pendingRecordingStore={dependencies.pendingRecordingStore}
         recordFlowProcessors={dependencies.recordFlowProcessors}
+        recordingController={recordingController}
         settingsRepository={dependencies.settingsRepository}
       />
     );
@@ -104,6 +132,9 @@ function renderActiveTab(activeTab: AppTab, dependencies: AppDependencies) {
     return (
       <TranslateScreen
         historyRepository={dependencies.historyRepository}
+        isProviderConfigured={dependencies.isProviderConfigured}
+        pendingRecordingStore={dependencies.pendingRecordingStore}
+        recordingController={recordingController}
         settingsRepository={dependencies.settingsRepository}
         translateProcessors={dependencies.translateProcessors}
       />

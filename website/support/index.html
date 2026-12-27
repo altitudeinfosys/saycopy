@@ -254,20 +254,74 @@
                 quickly.
               </p>
             </details>
+            <details id="kept-recording">
+              <summary>What does “Recording kept on this device” mean?</summary>
+              <p>
+                Updated SayCopy builds no longer delete a recording when it could not be
+                transcribed. The recording stays on your phone and SayCopy shows
+                <strong>Recording kept on this device</strong> with what it knows about the
+                attempt:
+              </p>
+              <ul>
+                <li>
+                  <strong>Nothing was sent to OpenRouter.</strong> For example, the token was
+                  missing, or recording stopped because you changed tabs or left the app. Tap
+                  <strong>Try again</strong> or <strong>Transcribe recording</strong>.
+                </li>
+                <li>
+                  <strong>OpenRouter did not process this recording.</strong> OpenRouter refused the
+                  request, for example because credits are required. Fix the cause, then tap
+                  <strong>Try again</strong>.
+                </li>
+                <li>
+                  <strong>SayCopy cannot confirm whether OpenRouter processed this
+                  recording.</strong> The connection dropped, the request timed out, or the server
+                  returned an error after the recording was sent. Tap <strong>Send again</strong>
+                  only if you accept that sending it again may be charged a second time.
+                </li>
+              </ul>
+              <p>
+                Tap <strong>Discard recording</strong> to delete it immediately. SayCopy keeps one
+                recording at a time, on the tab where you made it, so send or discard it before
+                recording again on either tab. A kept recording is stored only on this device and
+                is deleted when it is transcribed or discarded, or automatically after 24 hours.
+              </p>
+            </details>
+            <details>
+              <summary>What happens if I change tabs or leave the app while recording?</summary>
+              <p>
+                Recording stops and the audio is kept on your device. Nothing is sent until you
+                return and tap <strong>Transcribe recording</strong>. If you leave the Transcribe
+                tab after a recording was already sent, SayCopy finishes it and saves the result to
+                History. If you leave the Translate tab while speech is still being transcribed,
+                the text has no screen to land in, so SayCopy keeps the recording and offers
+                <strong>Send again</strong> when you return. <strong>Cancel recording</strong> still
+                deletes the recording right away.
+              </p>
+            </details>
             <details>
               <summary>What happens if my connection drops while processing?</summary>
               <p>
-                SayCopy automatically retries brief network drops, OpenRouter rate limits, and
-                temporary server errors up to two more times. It does not retry an invalid key,
-                missing credits, or a request that timed out, so you see those errors right away.
+                Updated SayCopy builds keep the recording on your device and show
+                <strong>Recording kept on this device</strong>. SayCopy does not re-send a recording
+                on its own after a dropped connection, a time-out, or a server error, because
+                OpenRouter may already have processed it and sending it again may be charged a
+                second time. You decide: tap <strong>Send again</strong> or
+                <strong>Discard recording</strong>. The only automatic retry is after an OpenRouter
+                rate-limit response, up to two more times, because OpenRouter refused that request.
+                Earlier builds retried network drops and server errors automatically and deleted
+                the recording when processing failed.
               </p>
             </details>
             <details>
               <summary>Where are my recordings and history stored?</summary>
               <p>
                 Version 1 stores history on the current device. It does not sync between devices,
-                and deleting the app may remove that local history. Temporary recordings are sent
-                for processing and are not kept in SayCopy history.
+                and deleting the app may remove that local history. Recordings are sent for
+                processing and are not kept in SayCopy history. In updated builds, a recording that
+                could not be transcribed is kept privately on the device, one at a time, until it is
+                transcribed or discarded, or for at most 24 hours. See
+                <a href="#kept-recording">Recording kept on this device</a>.
               </p>
             </details>
           </div>
@@ -294,7 +348,9 @@
           <h3>“OpenRouter token missing”</h3>
           <p>
             Follow the <a href="/setup">OpenRouter setup guide</a>, paste your key into SayCopy
-            Settings, and tap <strong>Save token</strong>.
+            Settings, and tap <strong>Save token</strong>. Updated SayCopy builds check for a saved
+            token before the microphone opens and show
+            <strong>Add your OpenRouter token in Settings before recording.</strong>
           </p>
 
           <h3>A request was rejected or payment is required</h3>
@@ -347,8 +403,10 @@
 
           <h3>A request timed out</h3>
           <p>
-            Check your internet connection and try a shorter recording. Model providers can also be
-            temporarily busy, so retrying after a moment may help.
+            Check your internet connection. Model providers can also be temporarily busy. Updated
+            SayCopy builds keep the recording, so you can tap <strong>Send again</strong> after a
+            moment instead of recording again. SayCopy cannot tell whether a timed-out request
+            reached OpenRouter, so sending it again may be charged a second time.
           </p>
         </section>
 

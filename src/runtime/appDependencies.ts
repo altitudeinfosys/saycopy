@@ -1,5 +1,9 @@
 import * as SecureStore from 'expo-secure-store';
 
+import {
+  createPendingRecordingStore,
+  type PendingRecordingStore,
+} from '../audio/pendingRecordingStore';
 import { createSettingsRepository, type SettingsRepository } from '../storage/settingsRepository';
 import {
   createSecureTokenStore,
@@ -55,20 +59,31 @@ export type TranslateProcessors = {
   ) => Promise<FlowTextResult>;
 };
 
+/** Answers whether a provider key is saved. The key itself never leaves the token store. */
+export type ProviderConfigurationCheck = () => Promise<boolean>;
+
 export type AppDependencies = {
   readonly historyRepository: HistoryRepository;
   readonly settingsRepository: SettingsRepository;
   readonly tokenStore: SecureTokenStore;
   readonly recordFlowProcessors: RecordFlowProcessors;
   readonly translateProcessors: TranslateProcessors;
+  readonly pendingRecordingStore: PendingRecordingStore;
+  readonly isProviderConfigured: ProviderConfigurationCheck;
 };
 
 export type CreateAppDependenciesOptions = {
   readonly createLocalDatabase?: () => LocalSqliteDatabase;
   readonly fetch?: OpenRouterFetch;
   readonly historyRepository?: HistoryRepository;
+  readonly pendingRecordingStore?: PendingRecordingStore;
   readonly secureStore?: SecureStoreLike;
   readonly settingsRepository?: SettingsRepository;
+  /**
+   * Flow-level deletion of recorded files. Leave it unset in the app: the recorder and the
+   * pending-recording store own recorded files, and a flow that deletes a failed recording
+   * leaves nothing to keep for a retry.
+   */
   readonly temporaryAudio?: TemporaryAudioCleanup;
 };
 
@@ -93,6 +108,7 @@ export function createAppDependencies({
   createLocalDatabase = createExpoSqliteLocalDatabase,
   fetch = createGlobalOpenRouterFetch(),
   historyRepository: injectedHistoryRepository,
+  pendingRecordingStore = createPendingRecordingStore(),
   secureStore = SecureStore,
   settingsRepository: injectedSettingsRepository,
   temporaryAudio,
@@ -120,6 +136,8 @@ export function createAppDependencies({
       temporaryAudio,
     }),
     translateProcessors: createTranslateProcessors({ provider, temporaryAudio }),
+    pendingRecordingStore,
+    isProviderConfigured: tokenStore.hasToken,
   };
 }
 

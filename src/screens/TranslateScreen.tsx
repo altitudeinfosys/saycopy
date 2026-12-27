@@ -14,18 +14,29 @@ import {
 } from 'react-native';
 
 import {
+  AudioRecorderError,
   type AudioRecordingController,
   MAX_RECORDING_DURATION_LABEL,
   useExpoAudioRecordingController,
 } from '../audio/audioRecorder';
+import type { PendingRecordingStore } from '../audio/pendingRecordingStore';
+import { useAppStateTransitions } from '../audio/useAppStateTransitions';
+import { usePendingRecordingState } from '../audio/usePendingRecordingState';
 import { createResultActions, type ResultActions } from '../components/ActionBar';
 import LanguagePickerButton from '../components/LanguagePickerButton';
+import PendingRecordingCard, {
+  DISCARD_FAILED_MESSAGE,
+  getPendingRecordingBlockMessage,
+  MISSING_PROVIDER_KEY_MESSAGE,
+} from '../components/PendingRecordingCard';
 import TagEditor from '../components/TagEditor';
 import type { HistorySourceType, Tag, TranslateHistoryItem } from '../domain/history';
 import { getLanguageLabel, type ConcreteLanguageId, type LanguageId } from '../domain/languages';
 import type { ModelPresetId } from '../domain/modelPresets';
+import type { FlowAudioInput } from '../flows/types';
 import {
   isStaleOpenRouterOperationError,
+  type ProviderConfigurationCheck,
   type TranslateProcessors,
 } from '../runtime/appDependencies';
 import { createSpeechPlayer, type SpeechPlayer } from '../speech/speechPlayer';
@@ -34,6 +45,8 @@ import type { HistoryRepository } from '../storage/sqlite/historyRepository';
 
 type TranslateScreenProps = {
   readonly historyRepository?: HistoryRepository;
+  readonly isProviderConfigured?: ProviderConfigurationCheck;
+  readonly pendingRecordingStore?: PendingRecordingStore;
   readonly recordingController?: AudioRecordingController;
   readonly resultActions?: ResultActions;
   readonly settingsRepository?: SettingsRepository;
@@ -105,6 +118,8 @@ function TranslateScreenWithDefaultController(
 
 function TranslateScreenContent({
   historyRepository,
+  isProviderConfigured,
+  pendingRecordingStore,
   recordingController,
   resultActions,
   settingsRepository,
@@ -141,6 +156,9 @@ function TranslateScreenContent({
   const [noticeText, setNoticeText] = useState('');
   const [isCopied, setIsCopied] = useState(false);
   const operationGenerationRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const isStartingRecordingRef = useRef(false);
+  const stoppedAudioRunRef = useRef<Promise<void> | null>(null);
   const [defaultResultActions] = useState(createResultActions);
   const [defaultSpeechPlayer] = useState(() => speechPlayer ?? createSpeechPlayer());
   const activeResultActions = resultActions ?? defaultResultActions;
@@ -150,11 +168,19 @@ function TranslateScreenContent({
     recordingController.getState,
     recordingController.getState,
   );
+  const pendingRecordingState = usePendingRecordingState(pendingRecordingStore);
+  const pendingRecording = pendingRecordingState.pending;
+  const ownPendingRecording = pendingRecording?.origin === 'translate' ? pendingRecording : null;
+  const isSendingRecording = pendingRecordingState.sendingOrigin !== null;
   const isRecording = recordingState.status === 'recording';
+  // A send keeps running after its screen closes, so the store reports it as well as the recorder.
   const isRecorderBusy =
     recordingState.status === 'requesting_permission' ||
     recordingState.status === 'stopping' ||
-    recordingState.status === 'processing';
+    recordingState.status === 'processing' ||
+    isSendingRecording;
+  const isTranscribingSpeech =
+    isTranscribing || pendingRecordingState.sendingOrigin === 'translate';
   const trimmedInput = inputText.trim();
   const canSwap = sourceLanguageId !== 'auto';
   const isBusy = isTranslating || isTranscribing || isRecorderBusy;
@@ -247,13 +273,102 @@ function TranslateScreenContent({
     };
   }, [historyRepository, settingsRepository]);
 
+  // Both the manual stop and the 3 minute timer hand a stopped recording on. Whichever arrives
+  // first owns it; the other joins that run instead of starting a second, separately billed one.
+  const runStoppedAudioOnce = useCallback((run: () => Promise<void>) => {
+    if (stoppedAudioRunRef.current) {
+      return stoppedAudioRunRef.current;
+    }
+
+    const activeRun = run().finally(() => {
+      if (stoppedAudioRunRef.current === activeRun) {
+        stoppedAudioRunRef.current = null;
+      }
+    });
+    stoppedAudioRunRef.current = activeRun;
+
+    return activeRun;
+  }, []);
+
+  // Keeps a stopped recording on the device without sending it.
+  const keepStoppedRecording = useCallback(async () => {
+    const stoppedState = recordingController.getState();
+    if (!pendingRecordingStore || stoppedState.status !== 'stopped' || !stoppedState.audio) {
+      return;
+    }
+
+    await recordingController.processStoppedAudio(async (audio) => {
+      const wasKept = await pendingRecordingStore.retain(audio, {
+        origin: 'translate',
+        reason: 'interrupted',
+      });
+
+      return wasKept ? 'retained' : undefined;
+    });
+  }, [pendingRecordingStore, recordingController]);
+
+  // Used when recording cannot continue (the app left the foreground or this screen closed):
+  // the audio is kept on the device and nothing is sent until the user asks.
+  const keepActiveRecording = useCallback(async () => {
+    if (!pendingRecordingStore) {
+      return;
+    }
+
+    try {
+      const { status } = recordingController.getState();
+      if (status === 'recording' || status === 'stopping') {
+        await recordingController.stop();
+      }
+
+      await runStoppedAudioOnce(keepStoppedRecording);
+    } catch (error) {
+      // A recording that was already cancelled or handed on leaves nothing to keep.
+      if (error instanceof AudioRecorderError && error.code === 'recording_not_started') {
+        return;
+      }
+
+      reportError(error, 'TranslateScreen.keepActiveRecording');
+    }
+  }, [keepStoppedRecording, pendingRecordingStore, recordingController, runStoppedAudioOnce]);
+
   useEffect(() => {
+    isMountedRef.current = true;
+    pendingRecordingStore?.enforceRetention();
+
     return () => {
+      isMountedRef.current = false;
       operationGenerationRef.current += 1;
-      void recordingController.cancel();
       void activeSpeechPlayer.stop();
+      const recorderState = recordingController.getState();
+
+      // Text transcribed after this screen closes has nowhere to go. With a store, the running
+      // send ends as a kept recording; cancelling here would delete the audio underneath it.
+      if (pendingRecordingStore && recorderState.status === 'processing') {
+        return;
+      }
+
+      if (
+        pendingRecordingStore &&
+        (recorderState.status === 'recording' ||
+          recorderState.status === 'stopping' ||
+          (recorderState.status === 'stopped' && recorderState.audio))
+      ) {
+        void keepActiveRecording();
+        return;
+      }
+
+      void recordingController.cancel();
     };
-  }, [activeSpeechPlayer, recordingController]);
+  }, [activeSpeechPlayer, keepActiveRecording, pendingRecordingStore, recordingController]);
+
+  useAppStateTransitions({
+    onActive: () => pendingRecordingStore?.enforceRetention(),
+    onBackground: () => {
+      if (recordingController.getState().status === 'recording') {
+        void keepActiveRecording();
+      }
+    },
+  });
 
   function saveLanguagePair(nextSource: LanguageId, nextTarget: ConcreteLanguageId) {
     void settingsRepository
@@ -365,41 +480,137 @@ function TranslateScreenContent({
     }
   }
 
-  async function transcribeStoppedRecording() {
+  async function transcribeAudio(audio: FlowAudioInput, isCurrent: () => boolean) {
     if (!translateProcessors) {
-      setErrorText('OpenRouter processing is not configured.');
+      throw new Error('OpenRouter processing is not configured.');
+    }
+
+    const result = await translateProcessors.transcribe(
+      { audio, sourceLanguageId, transcriptionModelId },
+      { isCurrent },
+    );
+    const spokenText = result.text.trim();
+
+    setInputText((currentText) =>
+      currentText.trim() ? `${currentText.trim()} ${spokenText}` : spokenText,
+    );
+    setInputSourceType('voice');
+    setInputSttModelId(result.modelId);
+    clearResult();
+  }
+
+  function transcribeStoppedRecording() {
+    return runStoppedAudioOnce(async () => {
+      // Transcribed text needs this screen to land in. Once it has closed, keep the audio.
+      if (pendingRecordingStore && !isMountedRef.current) {
+        await keepStoppedRecording();
+        return;
+      }
+
+      if (!translateProcessors) {
+        setErrorText('OpenRouter processing is not configured.');
+        return;
+      }
+
+      const operation = startOperation();
+      const isCurrent = () => operationGenerationRef.current === operation;
+      setIsTranscribing(true);
+
+      try {
+        await recordingController.processStoppedAudio(async (audio) => {
+          if (!pendingRecordingStore) {
+            await transcribeAudio(audio, isCurrent);
+            return undefined;
+          }
+
+          const outcome = await pendingRecordingStore.sendRecorded(audio, {
+            origin: 'translate',
+            send: (recordedAudio) => transcribeAudio(recordedAudio, isCurrent),
+            // Clearing or replacing the text cancels on purpose. Closing the screen does not.
+            shouldRetain: (error) =>
+              !isStaleOpenRouterOperationError(error) || !isMountedRef.current,
+          });
+
+          if (outcome.status === 'retained') {
+            // The failure is explained on the kept-recording card, next to Try again.
+            return 'retained';
+          }
+
+          if (outcome.status === 'failed') {
+            throw outcome.error;
+          }
+
+          return undefined;
+        });
+      } catch (error) {
+        reportError(error, 'TranslateScreen.transcribeStoppedRecording');
+        if (!isStaleOpenRouterOperationError(error) && isCurrent()) {
+          setErrorText(getErrorMessage(error, 'Could not transcribe the recording.'));
+        }
+      } finally {
+        if (isCurrent()) {
+          setIsTranscribing(false);
+        }
+      }
+    });
+  }
+
+  async function handleSendPendingRecording() {
+    if (!pendingRecordingStore || !areSettingsReady || isBusy) {
       return;
     }
 
     const operation = startOperation();
     const isCurrent = () => operationGenerationRef.current === operation;
+    setErrorText('');
     setIsTranscribing(true);
 
     try {
-      await recordingController.processStoppedAudio(async (audio) => {
-        const result = await translateProcessors.transcribe(
-          { audio, sourceLanguageId, transcriptionModelId },
-          { isCurrent },
-        );
-        const spokenText = result.text.trim();
+      const outcome = await pendingRecordingStore.sendPending((audio) =>
+        transcribeAudio(audio, isCurrent),
+      );
 
-        setInputText((currentText) =>
-          currentText.trim() ? `${currentText.trim()} ${spokenText}` : spokenText,
-        );
-        setInputSourceType('voice');
-        setInputSttModelId(result.modelId);
-        clearResult();
-      });
-    } catch (error) {
-      reportError(error, 'TranslateScreen.transcribeStoppedRecording');
-      if (!isStaleOpenRouterOperationError(error) && isCurrent()) {
-        setErrorText(getErrorMessage(error, 'Could not transcribe the recording.'));
+      if (outcome.status === 'failed') {
+        reportError(outcome.error, 'TranslateScreen.sendPendingRecording');
       }
     } finally {
       if (isCurrent()) {
         setIsTranscribing(false);
       }
     }
+  }
+
+  function handleDiscardPendingRecording() {
+    if (!pendingRecordingStore || isSendingRecording) {
+      return;
+    }
+
+    setErrorText(pendingRecordingStore.discard() ? '' : DISCARD_FAILED_MESSAGE);
+  }
+
+  // Asked before the microphone opens, so a missing key never costs the user a recording.
+  async function isProviderReadyForRecording() {
+    if (!isProviderConfigured) {
+      return true;
+    }
+
+    let isConfigured = true;
+    try {
+      isConfigured = await isProviderConfigured();
+    } catch (error) {
+      // An unreadable key store must not block recording; a failed send keeps the recording.
+      reportError(error, 'TranslateScreen.checkProviderConfigured');
+    }
+
+    if (!isMountedRef.current) {
+      return false;
+    }
+
+    if (!isConfigured) {
+      setErrorText(MISSING_PROVIDER_KEY_MESSAGE);
+    }
+
+    return isConfigured;
   }
 
   // A recording that hits the time limit stops on its own; transcribe it like a manual stop.
@@ -433,8 +644,27 @@ function TranslateScreenContent({
 
     try {
       if (!isRecording) {
-        await activeSpeechPlayer.stop();
-        await recordingController.start();
+        if (pendingRecording) {
+          setErrorText(getPendingRecordingBlockMessage(pendingRecording));
+          return;
+        }
+
+        if (isStartingRecordingRef.current) {
+          return;
+        }
+
+        isStartingRecordingRef.current = true;
+
+        try {
+          if (!(await isProviderReadyForRecording())) {
+            return;
+          }
+
+          await activeSpeechPlayer.stop();
+          await recordingController.start();
+        } finally {
+          isStartingRecordingRef.current = false;
+        }
         return;
       }
 
@@ -601,10 +831,10 @@ function TranslateScreenContent({
     ? 'Stop recording'
     : recordingState.status === 'requesting_permission'
       ? 'Preparing microphone'
-      : isTranscribing || recordingState.status === 'processing'
+      : isTranscribingSpeech || recordingState.status === 'processing'
         ? 'Transcribing'
         : 'Speak';
-  const statusText = isTranscribing
+  const statusText = isTranscribingSpeech
     ? `Transcribing your ${getLanguageLabel(sourceLanguageId)} speech`
     : isTranslating
       ? `Translating into ${getLanguageLabel(targetLanguageId)}`
@@ -760,6 +990,15 @@ function TranslateScreenContent({
           </Pressable>
         </View>
       </View>
+
+      {ownPendingRecording ? (
+        <PendingRecordingCard
+          isSending={isBusy || !areSettingsReady}
+          onDiscard={handleDiscardPendingRecording}
+          onSend={() => void handleSendPendingRecording()}
+          pending={ownPendingRecording}
+        />
+      ) : null}
 
       {statusText ? (
         <View

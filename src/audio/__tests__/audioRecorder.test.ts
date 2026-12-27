@@ -7,6 +7,7 @@ import {
 } from 'expo-audio';
 
 import type { FlowAudioInput } from '../../flows/types';
+import { configureErrorReporting } from '../../observability/errorReporting';
 import {
   createAudioRecordingController,
   createExpoAudioRecorderAdapter,
@@ -569,6 +570,257 @@ describe('createAudioRecordingController', () => {
       uri: 'file:///tmp/processing-cancel.m4a',
     });
     expect(controller.getState()).toEqual({ status: 'idle' });
+  });
+
+  it('runs one processor when a manual stop and the 3 minute timer collide', async () => {
+    const timer = createManualTimer();
+    const session = createSession({ uri: 'file:///tmp/collision.m4a' });
+    const cleanup = { cleanup: jest.fn().mockResolvedValue(undefined) };
+    const controller = createAudioRecordingController({
+      audioFileReader: { readBase64: jest.fn().mockResolvedValue('collision-base64') },
+      nativeRecorder: createNativeAdapter(session),
+      temporaryAudio: cleanup,
+      timer,
+    });
+    const processorDeferred = createDeferred<void>();
+    const firstProcessor = jest.fn(() => processorDeferred.promise);
+    const secondProcessor = jest.fn(async () => undefined);
+
+    await controller.start();
+    // The timer fires and, in the same tick, the user taps Stop.
+    const timerStop = timer.fireNext();
+    const manualStop = controller.stop();
+    await Promise.all([timerStop, manualStop]);
+
+    expect(session.stop).toHaveBeenCalledTimes(1);
+    expect(controller.getState()).toMatchObject({ status: 'stopped', stopReason: 'max_duration' });
+
+    const firstRun = controller.processStoppedAudio(firstProcessor);
+    const secondRun = controller.processStoppedAudio(secondProcessor);
+    processorDeferred.resolve();
+    await Promise.all([firstRun, secondRun]);
+
+    expect(firstProcessor).toHaveBeenCalledTimes(1);
+    expect(secondProcessor).not.toHaveBeenCalled();
+    expect(cleanup.cleanup).toHaveBeenCalledTimes(1);
+    expect(controller.getState()).toEqual({ status: 'stopped' });
+    await expect(controller.processStoppedAudio(secondProcessor)).rejects.toMatchObject({
+      code: 'recording_not_started',
+    });
+    expect(secondProcessor).not.toHaveBeenCalled();
+  });
+
+  it('shares one failure with every caller that joined the same processing run', async () => {
+    const primaryError = new Error('mock result creation failed');
+    const controller = createAudioRecordingController({
+      audioFileReader: { readBase64: jest.fn().mockResolvedValue('joined-base64') },
+      nativeRecorder: createNativeAdapter(createSession()),
+      temporaryAudio: { cleanup: jest.fn().mockResolvedValue(undefined) },
+    });
+    const processor = jest.fn(async () => {
+      throw primaryError;
+    });
+
+    await controller.start();
+    await controller.stop();
+    const results = await Promise.allSettled([
+      controller.processStoppedAudio(processor),
+      controller.processStoppedAudio(processor),
+    ]);
+
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(results).toEqual([
+      { status: 'rejected', reason: primaryError },
+      { status: 'rejected', reason: primaryError },
+    ]);
+  });
+
+  it('leaves the file alone and returns to idle when the processor keeps the recording', async () => {
+    const cleanup = { cleanup: jest.fn().mockResolvedValue(undefined) };
+    const controller = createAudioRecordingController({
+      audioFileReader: { readBase64: jest.fn().mockResolvedValue('kept-base64') },
+      nativeRecorder: createNativeAdapter(createSession({ uri: 'file:///tmp/kept.m4a' })),
+      temporaryAudio: cleanup,
+    });
+
+    await controller.start();
+    await controller.stop();
+    await controller.processStoppedAudio(async () => 'retained');
+
+    expect(cleanup.cleanup).not.toHaveBeenCalled();
+    expect(controller.getState()).toEqual({ status: 'idle' });
+  });
+
+  it('processes the next recording after a cancelled run, never reusing the cancelled one', async () => {
+    const cancelledDeferred = createDeferred<void>();
+    const startRecording = jest
+      .fn()
+      .mockResolvedValueOnce(createSession({ uri: 'file:///tmp/first.m4a' }))
+      .mockResolvedValueOnce(createSession({ uri: 'file:///tmp/second.m4a' }));
+    const controller = createAudioRecordingController({
+      audioFileReader: { readBase64: jest.fn().mockResolvedValue('next-base64') },
+      nativeRecorder: {
+        requestRecordingPermission: jest.fn().mockResolvedValue({ granted: true }),
+        startRecording,
+      },
+      temporaryAudio: { cleanup: jest.fn().mockResolvedValue(undefined) },
+    });
+
+    await controller.start();
+    await controller.stop();
+    const cancelledRun = controller.processStoppedAudio(() => cancelledDeferred.promise);
+    await controller.cancel();
+
+    await controller.start();
+    await controller.stop();
+    const nextProcessor = jest.fn(async () => undefined);
+    await controller.processStoppedAudio(nextProcessor);
+
+    expect(nextProcessor).toHaveBeenCalledWith(
+      expect.objectContaining({ uri: 'file:///tmp/second.m4a' }),
+    );
+    cancelledDeferred.resolve();
+    await cancelledRun;
+    expect(controller.getState()).toEqual({ status: 'stopped' });
+  });
+
+  it('surfaces a failed 3 minute auto-stop through state instead of an unhandled rejection', async () => {
+    const capture = jest.fn();
+    configureErrorReporting(capture);
+    const unhandled = jest.fn();
+    process.on('unhandledRejection', unhandled);
+
+    try {
+      const timer = createManualTimer();
+      const stopError = new Error('native stop failed for file:///private/recording.m4a');
+      const controller = createAudioRecordingController({
+        audioFileReader: { readBase64: jest.fn().mockResolvedValue('unused') },
+        nativeRecorder: createNativeAdapter(createSession({ stopError })),
+        temporaryAudio: { cleanup: jest.fn().mockResolvedValue(undefined) },
+        timer,
+      });
+
+      await controller.start();
+      await timer.fireNext();
+      await new Promise<void>((resolve) => setImmediate(() => resolve()));
+
+      expect(controller.getState()).toMatchObject({ error: stopError, status: 'failed' });
+      expect(unhandled).not.toHaveBeenCalled();
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture.mock.calls[0][1]).toEqual({
+        operation: 'audioRecorder.stopRecording',
+        category: 'unknown',
+      });
+      expect(JSON.stringify(capture.mock.calls)).not.toContain('private');
+    } finally {
+      process.off('unhandledRejection', unhandled);
+      configureErrorReporting(undefined);
+    }
+  });
+
+  describe('audio session restoration', () => {
+    const recordingMode = { allowsRecording: true, playsInSilentMode: true };
+    const restoredMode = { allowsRecording: false, playsInSilentMode: true };
+
+    function createRecorder(overrides: Partial<typeof mockExpoRecorder> = {}) {
+      return { ...mockExpoRecorder, ...overrides };
+    }
+
+    it('puts the audio session back after a recording stops', async () => {
+      const setAudioModeAsync = jest.fn().mockResolvedValue(undefined);
+      const adapter = createExpoAudioRecorderAdapter({
+        recorder: createRecorder(),
+        requestRecordingPermissionsAsync: mockRequestRecordingPermissionsAsync,
+        setAudioModeAsync,
+      });
+
+      const session = await adapter.startRecording();
+      expect(setAudioModeAsync.mock.calls).toEqual([[recordingMode]]);
+
+      await session.stop();
+      expect(setAudioModeAsync.mock.calls).toEqual([[recordingMode], [restoredMode]]);
+    });
+
+    it('puts the audio session back when the recording is cancelled', async () => {
+      const setAudioModeAsync = jest.fn().mockResolvedValue(undefined);
+      const controller = createAudioRecordingController({
+        audioFileReader: { readBase64: jest.fn().mockResolvedValue('unused') },
+        nativeRecorder: createExpoAudioRecorderAdapter({
+          recorder: createRecorder(),
+          requestRecordingPermissionsAsync: mockRequestRecordingPermissionsAsync,
+          setAudioModeAsync,
+        }),
+        temporaryAudio: { cleanup: jest.fn().mockResolvedValue(undefined) },
+      });
+
+      await controller.start();
+      await controller.cancel();
+
+      expect(setAudioModeAsync.mock.calls).toEqual([[recordingMode], [restoredMode]]);
+      expect(controller.getState()).toEqual({ status: 'idle' });
+    });
+
+    it('puts the audio session back when the native stop fails', async () => {
+      const setAudioModeAsync = jest.fn().mockResolvedValue(undefined);
+      const stopError = new Error('native stop failed');
+      const adapter = createExpoAudioRecorderAdapter({
+        recorder: createRecorder({ stop: jest.fn().mockRejectedValue(stopError) }),
+        requestRecordingPermissionsAsync: mockRequestRecordingPermissionsAsync,
+        setAudioModeAsync,
+      });
+
+      const session = await adapter.startRecording();
+      await expect(session.stop()).rejects.toBe(stopError);
+
+      expect(setAudioModeAsync.mock.calls).toEqual([[recordingMode], [restoredMode]]);
+    });
+
+    it('puts the audio session back when recording cannot start', async () => {
+      const setAudioModeAsync = jest.fn().mockResolvedValue(undefined);
+      const prepareError = new Error('recorder unavailable');
+      const adapter = createExpoAudioRecorderAdapter({
+        recorder: createRecorder({
+          prepareToRecordAsync: jest.fn().mockRejectedValue(prepareError),
+        }),
+        requestRecordingPermissionsAsync: mockRequestRecordingPermissionsAsync,
+        setAudioModeAsync,
+      });
+
+      await expect(adapter.startRecording()).rejects.toBe(prepareError);
+
+      expect(setAudioModeAsync.mock.calls).toEqual([[recordingMode], [restoredMode]]);
+    });
+
+    it('reports a failed restoration without changing the recording outcome', async () => {
+      const capture = jest.fn();
+      configureErrorReporting(capture);
+
+      try {
+        const setAudioModeAsync = jest
+          .fn()
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new Error('audio session busy'));
+        const adapter = createExpoAudioRecorderAdapter({
+          recorder: createRecorder(),
+          requestRecordingPermissionsAsync: mockRequestRecordingPermissionsAsync,
+          setAudioModeAsync,
+        });
+
+        const session = await adapter.startRecording();
+        await expect(session.stop()).resolves.toEqual({
+          durationMs: 1000,
+          uri: 'file:///tmp/expo-recording.m4a',
+        });
+
+        expect(capture).toHaveBeenCalledTimes(1);
+        expect(capture.mock.calls[0][1]).toEqual({
+          operation: 'audioRecorder.restoreAudioMode',
+          category: 'unknown',
+        });
+      } finally {
+        configureErrorReporting(undefined);
+      }
+    });
   });
 
   it('cleans temporary audio and preserves the primary error for unrecoverable failures', async () => {

@@ -1,4 +1,4 @@
-import { isAppError } from '../domain/errors';
+import { isAppError, isAppErrorDelivery } from '../domain/errors';
 
 export type ErrorDiagnostics = Readonly<Record<string, string | number | boolean>>;
 export type ErrorSink = (error: Error, diagnostics: ErrorDiagnostics) => void;
@@ -24,6 +24,8 @@ export function reportError(error: unknown, operation: string): void {
   if (isAppError(error)) {
     if (error.provider === 'openrouter') diagnostics.provider = 'openrouter';
     if (typeof error.retryable === 'boolean') diagnostics.retryable = error.retryable;
+    // Fixed enum: tells a failure before the request apart from one with an unknown outcome.
+    if (isAppErrorDelivery(error.delivery)) diagnostics.delivery = error.delivery;
     const cause = error.cause;
     if (typeof cause === 'object' && cause !== null && 'httpStatus' in cause &&
         typeof cause.httpStatus === 'number' && Number.isInteger(cause.httpStatus) &&

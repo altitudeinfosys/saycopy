@@ -3,6 +3,8 @@ import {
   createTranslateProcessors,
   isStaleOpenRouterOperationError,
 } from '../appDependencies';
+import { createPendingRecordingStore } from '../../audio/pendingRecordingStore';
+import { createInMemoryPendingRecordingFileSystem } from '../../audio/test/inMemoryPendingRecordingFileSystem';
 import type { OpenRouterFetch } from '../../providers/openRouter/client';
 import {
   createDemoHistoryRepository,
@@ -36,6 +38,32 @@ function jsonResponse(body: unknown) {
 }
 
 describe('createAppDependencies', () => {
+  it('answers whether a token is saved without handing the token out', async () => {
+    const secureStore = createSecureStore();
+    const pendingRecordingStore = createPendingRecordingStore({
+      fileSystem: createInMemoryPendingRecordingFileSystem(),
+    });
+    const dependencies = createAppDependencies({
+      fetch: jest.fn(),
+      historyRepository: createDemoHistoryRepository(),
+      pendingRecordingStore,
+      secureStore,
+      settingsRepository: createDemoSettingsRepository(),
+    });
+
+    await expect(dependencies.isProviderConfigured()).resolves.toBe(false);
+
+    await dependencies.tokenStore.setToken('sk-or-v1-configured-check-token');
+    const answer = await dependencies.isProviderConfigured();
+
+    expect(answer).toBe(true);
+    expect(JSON.stringify(answer)).not.toContain('sk-or');
+
+    await dependencies.tokenStore.setToken('   ');
+    await expect(dependencies.isProviderConfigured()).resolves.toBe(false);
+    expect(dependencies.pendingRecordingStore).toBe(pendingRecordingStore);
+  });
+
   it('uses the same SecureStore token store for settings and OpenRouter flow requests', async () => {
     const secureStore = createSecureStore();
     const fetchImpl: jest.MockedFunction<OpenRouterFetch> = jest.fn<

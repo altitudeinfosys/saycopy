@@ -100,12 +100,21 @@ export type AudioRecordingControllerTimer = {
 
 export type AudioRecordingStateListener = (state: AudioRecordingState) => void;
 
+/**
+ * What a processor did with the recorded file. Returning nothing lets the recorder delete it;
+ * `'retained'` means the processor took ownership (for example to offer a retry), so the recorder
+ * leaves the file alone. A processor that throws always gets the file deleted.
+ */
+export type StoppedAudioDisposition = 'retained';
+
+export type StoppedAudioProcessor = (
+  audio: FlowAudioInput,
+) => Promise<StoppedAudioDisposition | void>;
+
 export type AudioRecordingController = {
   readonly cancel: () => Promise<void>;
   readonly getState: () => AudioRecordingState;
-  readonly processStoppedAudio: (
-    processor: (audio: FlowAudioInput) => Promise<void>,
-  ) => Promise<void>;
+  readonly processStoppedAudio: (processor: StoppedAudioProcessor) => Promise<void>;
   readonly start: () => Promise<void>;
   readonly stop: () => Promise<FlowAudioInput>;
   readonly subscribe: (listener: AudioRecordingStateListener) => () => void;
@@ -196,6 +205,7 @@ export function createAudioRecordingController({
   let session: NativeAudioRecordingSession | undefined;
   let maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
   let cancelPromise: Promise<void> | undefined;
+  let processingPromise: Promise<void> | undefined;
   let startPromise: Promise<void> | undefined;
   let stopPromise: Promise<FlowAudioInput> | undefined;
   let transitionGeneration = 0;
@@ -308,6 +318,8 @@ export function createAudioRecordingController({
       transitionGeneration += 1;
       const cancelGeneration = transitionGeneration;
       clearMaxDurationTimer();
+      // A cancelled run no longer stands in for the next recording's processing.
+      processingPromise = undefined;
 
       if (stopPromise) {
         cancelPromise = (async () => {
@@ -382,7 +394,13 @@ export function createAudioRecordingController({
       return state;
     },
     async processStoppedAudio(processor) {
-      if ((state.status !== 'stopped' && state.status !== 'processing') || !state.audio) {
+      // A manual stop and the 3 minute timer can both ask to process the same recording. Only
+      // the first request runs; the second joins it instead of sending the audio twice.
+      if (processingPromise) {
+        return processingPromise;
+      }
+
+      if (state.status !== 'stopped' || !state.audio) {
         throw new AudioRecorderError('recording_not_started', 'No stopped recording to process.');
       }
 
@@ -391,28 +409,45 @@ export function createAudioRecordingController({
       const stopReason = state.stopReason;
       emit({ audio, status: 'processing', stopReason });
 
-      try {
-        await processor(audio);
-        if (operationGeneration !== transitionGeneration) {
-          return;
-        }
+      const run = (async () => {
+        try {
+          const disposition = await processor(audio);
+          if (operationGeneration !== transitionGeneration) {
+            return;
+          }
 
-        await cleanupStoppedAudio(audio);
-        if (operationGeneration !== transitionGeneration) {
-          return;
-        }
+          if (disposition === 'retained') {
+            emit({ status: 'idle' });
+            return;
+          }
 
-        emit({ status: 'stopped' });
-      } catch (error) {
-        reportError(error, 'audioRecorder.processStoppedAudio');
-        if (operationGeneration !== transitionGeneration) {
+          await cleanupStoppedAudio(audio);
+          if (operationGeneration !== transitionGeneration) {
+            return;
+          }
+
+          emit({ status: 'stopped' });
+        } catch (error) {
+          reportError(error, 'audioRecorder.processStoppedAudio');
+          if (operationGeneration !== transitionGeneration) {
+            throw error;
+          }
+
+          await cleanupStoppedAudio(audio);
+          emit({ error, status: 'failed' });
           throw error;
         }
+      })();
+      const release = () => {
+        if (processingPromise === run) {
+          processingPromise = undefined;
+        }
+      };
 
-        await cleanupStoppedAudio(audio);
-        emit({ error, status: 'failed' });
-        throw error;
-      }
+      processingPromise = run;
+      run.then(release, release);
+
+      return run;
     },
     async start() {
       if (startPromise) {
@@ -458,7 +493,10 @@ export function createAudioRecordingController({
             session = startedSession;
             emit({ status: 'recording' });
             maxDurationTimer = timer.setTimeout(() => {
-              void stopRecording('max_duration');
+              stopRecording('max_duration').catch((error: unknown) => {
+                // Recorder state already shows the failure; nothing awaits this timer-driven stop.
+                reportError(error, 'audioRecorder.maxDurationStop');
+              });
             }, MAX_RECORDING_DURATION_MS);
           } catch (error) {
             reportError(error, 'audioRecorder.start');
@@ -494,6 +532,21 @@ export function createExpoAudioRecorderAdapter({
   requestRecordingPermissionsAsync = requestExpoRecordingPermissionsAsync,
   setAudioModeAsync = setExpoAudioModeAsync,
 }: ExpoAudioRecorderAdapterDependencies): AudioRecorderNativeAdapter {
+  // Recording switches the shared audio session into a record-capable mode. Leaving it there
+  // changes how later playback (such as Listen on the Translate tab) is routed, so every way out
+  // of a recording puts the session back.
+  async function restoreAudioMode() {
+    try {
+      await setAudioModeAsync({
+        allowsRecording: false,
+        playsInSilentMode: true,
+      });
+    } catch (error) {
+      reportError(error, 'audioRecorder.restoreAudioMode');
+      // Restoring the session is best-effort and must not replace the recording outcome.
+    }
+  }
+
   return {
     async requestRecordingPermission() {
       const permission = await requestRecordingPermissionsAsync();
@@ -505,12 +558,22 @@ export function createExpoAudioRecorderAdapter({
         playsInSilentMode: true,
       });
 
-      await recorder.prepareToRecordAsync();
-      recorder.record();
+      try {
+        await recorder.prepareToRecordAsync();
+        recorder.record();
+      } catch (error) {
+        await restoreAudioMode();
+        throw error;
+      }
 
       return {
         async stop() {
-          await recorder.stop();
+          try {
+            await recorder.stop();
+          } finally {
+            await restoreAudioMode();
+          }
+
           const status = recorder.getStatus();
 
           return {
