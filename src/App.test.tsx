@@ -106,6 +106,7 @@ describe('App shell', () => {
 
     expect(await screen.findByText('OpenRouter token missing')).toBeTruthy();
     expect(screen.getByText('Recording defaults')).toBeTruthy();
+    expect(await screen.findByTestId('app-version-footer')).toBeTruthy();
   });
 
   it('sweeps kept recordings once at launch and offers a valid one', async () => {

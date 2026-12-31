@@ -37,6 +37,10 @@ const easConfig = require('../../eas.json') as {
   };
 };
 
+const resolveConfig = jest.requireActual<
+  (input: { readonly config: object }) => { readonly extra: Readonly<Record<string, unknown>> }
+>('../../app.config.js');
+
 describe('Expo app config', () => {
   it('uses the SayCopy product name and confirmed Android application identity', () => {
     expect(appConfig.expo.name).toBe('SayCopy');
@@ -93,5 +97,38 @@ describe('Expo app config', () => {
         },
       }),
     );
+  });
+});
+
+describe('build date stamping', () => {
+  const originalEnvironment = process.env;
+
+  afterEach(() => {
+    process.env = originalEnvironment;
+    jest.useRealTimers();
+  });
+
+  it('stamps the UTC date on EAS build workers and keeps the EAS project link', () => {
+    jest.useFakeTimers({ now: new Date('2026-12-31T23:59:59.000Z') });
+    process.env = {
+      ...originalEnvironment,
+      EAS_BUILD: 'true',
+      EXPO_PUBLIC_SENTRY_DSN: 'test',
+      SENTRY_ORG: 'test',
+      SENTRY_PROJECT: 'test',
+      SENTRY_AUTH_TOKEN: 'test',
+    };
+
+    expect(resolveConfig({ config: appConfig.expo }).extra).toEqual({
+      eas: { projectId: '146688ee-d90f-4ee9-8107-7633a1168c04' },
+      buildDate: '2026-12-31',
+    });
+  });
+
+  it('leaves the date out of local config evaluations', () => {
+    process.env = { ...originalEnvironment };
+    delete process.env.EAS_BUILD;
+
+    expect(resolveConfig({ config: appConfig.expo }).extra).not.toHaveProperty('buildDate');
   });
 });
