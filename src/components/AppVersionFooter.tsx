@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 
-import { formatBuildDate, loadAppBuildInfo, type AppBuildInfo } from '../runtime/appBuildInfo';
+import { formatVersionDate, loadAppBuildInfo, type AppBuildInfo } from '../runtime/appBuildInfo';
 
 export default function AppVersionFooter() {
   const [info, setInfo] = useState<AppBuildInfo | null>(null);
@@ -18,11 +18,11 @@ export default function AppVersionFooter() {
 
   if (!info) return null;
 
-  const buildDate = formatBuildDate(info.buildDate);
+  const versionDate = formatVersionDate(info.versionDate);
   const lines = [
     info.version ? `SayCopy version ${info.version}` : 'SayCopy version unavailable',
     `${info.isPreview ? 'Preview build' : 'Build'} ${info.buildNumber ?? 'number unavailable'}`,
-    buildDate ? `Build date: ${buildDate} (UTC)` : 'Build date unavailable',
+    versionDate ? `Version date: ${versionDate}` : 'Version date unavailable',
   ];
 
   return (

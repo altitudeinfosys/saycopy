@@ -8,8 +8,8 @@ export type AppBuildInfo = {
   readonly version: string | null;
   /** iOS CFBundleVersion / Android versionCode of the installed native package. */
   readonly buildNumber: string | null;
-  /** UTC calendar date (YYYY-MM-DD) stamped into the binary by the EAS build worker. */
-  readonly buildDate: string | null;
+  /** Checked-in release-candidate date (YYYY-MM-DD), the same in every build of one commit. */
+  readonly versionDate: string | null;
   readonly isPreview: boolean;
 };
 
@@ -39,16 +39,16 @@ export async function loadAppBuildInfo(): Promise<AppBuildInfo> {
   return {
     version,
     buildNumber,
-    buildDate: toText(Constants.expoConfig?.extra?.buildDate),
+    versionDate: toText(Constants.expoConfig?.extra?.versionDate?.date),
     isPreview: process.env.EXPO_PUBLIC_APP_ENVIRONMENT === 'preview',
   };
 }
 
 /** English to match the rest of the interface; UTC so every device shows the same date. */
-export function formatBuildDate(buildDate: string | null): string | null {
-  if (!buildDate || !/^\d{4}-\d{2}-\d{2}$/.test(buildDate)) return null;
-  const date = new Date(`${buildDate}T00:00:00.000Z`);
-  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== buildDate) return null;
+export function formatVersionDate(versionDate: string | null): string | null {
+  if (!versionDate || !/^\d{4}-\d{2}-\d{2}$/.test(versionDate)) return null;
+  const date = new Date(`${versionDate}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== versionDate) return null;
   return date.toLocaleDateString('en-US', {
     day: 'numeric',
     month: 'long',

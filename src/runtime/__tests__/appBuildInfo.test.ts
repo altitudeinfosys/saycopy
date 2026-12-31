@@ -2,7 +2,7 @@ import Constants from 'expo-constants';
 import { TurboModuleRegistry } from 'react-native';
 
 import { configureErrorReporting } from '../../observability/errorReporting';
-import { formatBuildDate, loadAppBuildInfo } from '../appBuildInfo';
+import { formatVersionDate, loadAppBuildInfo } from '../appBuildInfo';
 
 const originalExtra = Constants.expoConfig?.extra;
 const originalEnvironment = process.env.EXPO_PUBLIC_APP_ENVIRONMENT;
@@ -13,9 +13,9 @@ function mockNativeRelease(fetchNativeRelease: () => Promise<unknown>) {
     .mockImplementation((name) => (name === 'RNSentry' ? { fetchNativeRelease } : null) as never);
 }
 
-function setBuildDate(buildDate: unknown) {
+function setVersionDate(date: unknown) {
   if (!Constants.expoConfig) throw new Error('Expected the Expo config in tests.');
-  Constants.expoConfig.extra = { ...originalExtra, buildDate };
+  Constants.expoConfig.extra = { ...originalExtra, versionDate: { version: '9.8.7', date } };
 }
 
 afterEach(() => {
@@ -29,13 +29,13 @@ afterEach(() => {
 describe('loadAppBuildInfo', () => {
   it('uses the installed native version and build number, not the JavaScript config', async () => {
     mockNativeRelease(async () => ({ id: 'app', version: '9.8.7', build: '321' }));
-    setBuildDate('2026-12-31');
+    setVersionDate('2026-12-31');
     process.env.EXPO_PUBLIC_APP_ENVIRONMENT = 'preview';
 
     await expect(loadAppBuildInfo()).resolves.toEqual({
       version: '9.8.7',
       buildNumber: '321',
-      buildDate: '2026-12-31',
+      versionDate: '2026-12-31',
       isPreview: true,
     });
   });
@@ -46,6 +46,7 @@ describe('loadAppBuildInfo', () => {
     ['the metadata is empty', () => mockNativeRelease(async () => ({ version: ' ' }))],
   ])('reports a safe diagnostic and invents nothing when %s', async (_name, arrange) => {
     arrange();
+    setVersionDate(undefined);
     const sink = jest.fn();
     configureErrorReporting(sink);
     process.env.EXPO_PUBLIC_APP_ENVIRONMENT = 'production';
@@ -53,7 +54,7 @@ describe('loadAppBuildInfo', () => {
     await expect(loadAppBuildInfo()).resolves.toEqual({
       version: null,
       buildNumber: null,
-      buildDate: null,
+      versionDate: null,
       isPreview: false,
     });
     expect(sink).toHaveBeenCalledTimes(1);
@@ -65,16 +66,16 @@ describe('loadAppBuildInfo', () => {
   });
 });
 
-describe('formatBuildDate', () => {
-  it('shows the stamped UTC calendar date', () => {
-    expect(formatBuildDate('2026-12-31')).toBe('December 31, 2026');
-    expect(formatBuildDate('2027-01-01')).toBe('January 1, 2027');
+describe('formatVersionDate', () => {
+  it('shows the checked-in calendar date in any device time zone', () => {
+    expect(formatVersionDate('2026-12-31')).toBe('December 31, 2026');
+    expect(formatVersionDate('2027-01-01')).toBe('January 1, 2027');
   });
 
   it.each([null, '', 'today', '2026-02-30', '2026-13-01', '2026-12-31T10:00:00Z'])(
     'rejects %p',
     (value) => {
-      expect(formatBuildDate(value)).toBeNull();
+      expect(formatVersionDate(value)).toBeNull();
     },
   );
 });

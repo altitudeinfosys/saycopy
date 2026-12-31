@@ -54,6 +54,16 @@ node --check website/api/contact.js
 
 CI runs the same checks for pull requests and pushes to `main`.
 
+## Version date
+
+Settings shows a version date read from `expo.extra.versionDate` in `app.json`. It is the UTC date the release candidate was prepared, not a store release date, and it is checked in so the iOS and Android builds of one commit always agree.
+
+For every new release candidate, before building:
+
+1. Set `versionDate.date` to that day's UTC date (`YYYY-MM-DD`), even if the version is unchanged.
+2. If `expo.version` changes, set `versionDate.version` to match. A test fails when they differ.
+3. Build both platforms from the same commit. EAS assigns the build numbers.
+
 ## Project structure
 
 - `src/` — application, domain, provider, storage, and UI code

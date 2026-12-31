@@ -15,17 +15,17 @@ describe('AppVersionFooter', () => {
     mockLoadAppBuildInfo.mockResolvedValue({
       version: '1.1.2',
       buildNumber: '16',
-      buildDate: '2026-12-31',
+      versionDate: '2026-12-31',
       isPreview: true,
     });
     render(<AppVersionFooter />);
 
     expect(await screen.findByText('SayCopy version 1.1.2')).toBeTruthy();
     expect(screen.getByText('Preview build 16')).toBeTruthy();
-    expect(screen.getByText('Build date: December 31, 2026 (UTC)')).toBeTruthy();
+    expect(screen.getByText('Version date: December 31, 2026')).toBeTruthy();
     expect(
       screen.getByLabelText(
-        'SayCopy version 1.1.2. Preview build 16. Build date: December 31, 2026 (UTC).',
+        'SayCopy version 1.1.2. Preview build 16. Version date: December 31, 2026.',
       ),
     ).toBeTruthy();
   });
@@ -34,7 +34,7 @@ describe('AppVersionFooter', () => {
     mockLoadAppBuildInfo.mockResolvedValue({
       version: '1.1.2',
       buildNumber: '17',
-      buildDate: '2026-12-31',
+      versionDate: '2026-12-31',
       isPreview: false,
     });
     render(<AppVersionFooter />);
@@ -47,13 +47,13 @@ describe('AppVersionFooter', () => {
     mockLoadAppBuildInfo.mockResolvedValue({
       version: null,
       buildNumber: null,
-      buildDate: null,
+      versionDate: null,
       isPreview: false,
     });
     render(<AppVersionFooter />);
 
     expect(await screen.findByText('SayCopy version unavailable')).toBeTruthy();
     expect(screen.getByText('Build number unavailable')).toBeTruthy();
-    expect(screen.getByText('Build date unavailable')).toBeTruthy();
+    expect(screen.getByText('Version date unavailable')).toBeTruthy();
   });
 });
