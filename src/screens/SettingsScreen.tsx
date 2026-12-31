@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import AppVersionFooter from '../components/AppVersionFooter';
 import { LANGUAGE_OPTIONS, type LanguageId } from '../domain/languages';
 import {
   DEFAULT_MODEL_PRESET_ID,
@@ -1043,6 +1044,8 @@ export default function SettingsScreen({
           {errorText}
         </Text>
       ) : null}
+
+      <AppVersionFooter />
 
       <CatalogPickerModal
         emptyText="No matching transcription models."

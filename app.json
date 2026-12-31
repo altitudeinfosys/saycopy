@@ -54,6 +54,10 @@
       "expo-status-bar"
     ],
     "extra": {
+      "versionDate": {
+        "version": "1.1.2",
+        "date": "2026-12-31"
+      },
       "eas": {
         "projectId": "146688ee-d90f-4ee9-8107-7633a1168c04"
       }

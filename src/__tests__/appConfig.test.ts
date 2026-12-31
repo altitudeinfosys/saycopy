@@ -1,6 +1,12 @@
+import { formatVersionDate } from '../runtime/appBuildInfo';
+
 const appConfig = require('../../app.json') as {
   readonly expo: {
     readonly name?: string;
+    readonly version?: string;
+    readonly extra?: {
+      readonly versionDate?: { readonly date?: string; readonly version?: string };
+    };
     readonly android?: {
       readonly allowBackup?: boolean;
       readonly adaptiveIcon?: {
@@ -41,6 +47,11 @@ describe('Expo app config', () => {
   it('uses the SayCopy product name and confirmed Android application identity', () => {
     expect(appConfig.expo.name).toBe('SayCopy');
     expect(appConfig.expo.android?.package).toBe('com.altitudeinfosys.saycopy');
+  });
+
+  it('dates the current version, so a version bump cannot keep the previous date', () => {
+    expect(appConfig.expo.extra?.versionDate?.version).toBe(appConfig.expo.version);
+    expect(formatVersionDate(appConfig.expo.extra?.versionDate?.date ?? null)).not.toBeNull();
   });
 
   it('declares Android application identity and adaptive icon metadata', () => {
