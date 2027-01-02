@@ -18,12 +18,12 @@ it('reports safe HTTP diagnostics once, excluding the original message and paylo
   const error = createAppError('unknown', 'private transcript sk-or-v1-secret', {
     provider: 'openrouter', cause: { httpStatus: 400, payload: 'BASE64_PRIVATE_AUDIO' },
   });
-  reportError(error, 'openRouter.transcribe');
+  reportError(error, 'client.executeWithRetries');
   reportError(error, 'RecordScreen.process');
   expect(capture).toHaveBeenCalledTimes(1);
   const [safeError, diagnostics] = capture.mock.calls[0];
-  expect(safeError.message).toBe('openRouter.transcribe failed (unknown).');
-  expect(diagnostics).toEqual({ operation: 'openRouter.transcribe', category: 'unknown',
+  expect(safeError.message).toBe('client.executeWithRetries failed (unknown).');
+  expect(diagnostics).toEqual({ operation: 'client.executeWithRetries', category: 'unknown',
     provider: 'openrouter', httpStatus: 400 });
   expect(JSON.stringify(diagnostics)).not.toMatch(/private|secret|BASE64/);
 });
@@ -55,8 +55,8 @@ it('keeps only a well-formed delivery tag when scrubbing an event', () => {
 it('records distinct failures and never lets a broken reporting sink interrupt recovery', () => {
   const capture = jest.fn(() => { throw new Error('reporter unavailable'); });
   configureErrorReporting(capture);
-  expect(() => reportError(new Error('private text'), 'storage.save')).not.toThrow();
-  expect(() => reportError(new Error('private text'), 'storage.save')).not.toThrow();
+  expect(() => reportError(new Error('private text'), 'settingsRepository.parseSettingValue')).not.toThrow();
+  expect(() => reportError(new Error('private text'), 'settingsRepository.parseSettingValue')).not.toThrow();
   expect(capture).toHaveBeenCalledTimes(2);
 });
 
@@ -94,9 +94,9 @@ it('configures unsampled error reporting, disabled content capture, and the SDK 
   expect(Sentry.init).toHaveBeenCalledWith(expect.objectContaining({ sampleRate: 1,
     sendDefaultPii: false, maxBreadcrumbs: 0, tracesSampleRate: 0,
     attachScreenshot: false, attachViewHierarchy: false, beforeSend: scrubErrorEvent }));
-  reportError(new Error('private original'), 'storage.save');
+  reportError(new Error('private original'), 'settingsRepository.parseSettingValue');
   expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(Error), {
-    tags: { operation: 'storage.save', category: 'unknown' },
+    tags: { operation: 'settingsRepository.parseSettingValue', category: 'unknown' },
   });
 });
 
@@ -133,4 +133,39 @@ it('reports asynchronous system speech failures', async () => {
   speak.mock.calls[0][1].onError(new Error('private speech failure'));
   expect(capture).toHaveBeenCalledTimes(1);
   expect(capture.mock.calls[0][0].message).toBe('speechPlayer.speak failed (unknown).');
+});
+
+it('rejects content even when it looks like a valid diagnostic label or basename', () => {
+  const capture = jest.fn();
+  configureErrorReporting(capture);
+  reportError(new Error('CANARY_TRANSCRIPT'), 'CANARY_KEY');
+  expect(capture.mock.calls[0][0].message).toBe('application failed (unknown).');
+  expect(capture.mock.calls[0][1].operation).toBe('application');
+
+  const result = scrubErrorEvent({
+    type: undefined,
+    tags: { operation: 'CANARY_KEY', category: 'CANARY_AUDIO', provider: 'CANARY_TRANSCRIPT',
+      retryable: 'CANARY_TRANSLATION', httpStatus: 'CANARY_CLIPBOARD', delivery: 'CANARY_USER' },
+    exception: { values: [{ mechanism: { type: 'CANARY_USER', handled: false },
+      stacktrace: { frames: [{ filename: '/private/CANARY_AUDIO.bundle' }] } }] },
+    debug_meta: { images: [{ type: 'sourcemap', code_file: 'CANARY_KEY',
+      debug_id: '12345678-1234-1234-1234-123456789012' }] },
+  });
+  expect(result.tags).toEqual({});
+  expect(result.exception?.values?.[0].mechanism).toEqual({ type: 'generic', handled: false });
+  expect(JSON.stringify(result)).not.toContain('CANARY');
+});
+
+it('preserves bounded provider diagnostics and mobile bundle locations', () => {
+  const result = scrubErrorEvent({ type: undefined,
+    tags: { operation: 'client.executeWithRetries', category: 'rate_limited',
+      delivery: 'rejected', provider: 'openrouter', retryable: true, httpStatus: 429 },
+    exception: { values: [{ stacktrace: { frames: [
+      { filename: 'app:///main.jsbundle' }, { filename: 'app:///index.android.bundle' },
+    ] } }] },
+  });
+  expect(result.tags).toEqual({ operation: 'client.executeWithRetries', category: 'rate_limited',
+    delivery: 'rejected', provider: 'openrouter', retryable: 'true', httpStatus: '429' });
+  expect(result.exception?.values?.[0].stacktrace?.frames?.map(frame => frame.filename))
+    .toEqual(['main.jsbundle', 'index.android.bundle']);
 });
