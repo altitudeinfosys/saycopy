@@ -1,22 +1,32 @@
 import * as Sentry from '@sentry/react-native';
 import type { ErrorEvent, StackFrame } from '@sentry/core';
 
-import { configureErrorReporting } from './errorReporting';
+import { isAppErrorCategory, isAppErrorDelivery } from '../domain/errors';
+import { configureErrorReporting, isReportingOperation } from './errorReporting';
 
-const SAFE_TAGS = new Set([
-  'operation',
-  'category',
-  'provider',
-  'retryable',
-  'httpStatus',
-  'delivery',
-]);
+const mechanisms = new Set(['generic', 'onerror', 'onunhandledrejection', 'react', 'auto.core.react']);
+const bundles = new Set(['index.bundle', 'index.android.bundle', 'main.jsbundle', 'index.ios.bundle']);
+
+function isSafeTag(key: string, value: string): boolean {
+  switch (key) {
+    case 'operation': return isReportingOperation(value);
+    case 'category': return isAppErrorCategory(value);
+    case 'provider': return value === 'openrouter';
+    case 'retryable': return value === 'true' || value === 'false';
+    case 'httpStatus': return /^[1-5][0-9]{2}$/.test(value);
+    case 'delivery': return isAppErrorDelivery(value);
+    default: return false;
+  }
+}
 
 /** Reconstruct rather than redact: newly added SDK fields cannot leak content. */
 export function scrubErrorEvent(event: ErrorEvent): ErrorEvent {
-  const tags = Object.fromEntries(Object.entries(event.tags ?? {}).filter(([key, value]) =>
-    SAFE_TAGS.has(key) && /^(?:[A-Za-z0-9_.-]{1,100})$/.test(String(value)),
-  ).map(([key, value]) => [key, String(value)]));
+  const tags: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(event.tags ?? {})) {
+    if (typeof raw !== 'string' && typeof raw !== 'boolean' && typeof raw !== 'number') continue;
+    const value = String(raw);
+    if (isSafeTag(key, value)) tags[key] = value;
+  }
   return {
     type: undefined,
     event_id: event.event_id,
@@ -42,8 +52,8 @@ export function scrubErrorEvent(event: ErrorEvent): ErrorEvent {
           ? `${tags.operation} failed (${tags.category ?? 'unknown'}).`
           : 'Unhandled application error.',
         mechanism: exception.mechanism ? {
-          type: exception.mechanism.type,
-          handled: exception.mechanism.handled,
+          type: mechanisms.has(exception.mechanism.type) ? exception.mechanism.type : 'generic',
+          handled: typeof exception.mechanism.handled === 'boolean' ? exception.mechanism.handled : undefined,
         } : undefined,
         stacktrace: exception.stacktrace ? {
           frames: exception.stacktrace.frames?.map(scrubFrame),
@@ -55,12 +65,13 @@ export function scrubErrorEvent(event: ErrorEvent): ErrorEvent {
 
 function scrubFrame(frame: StackFrame): StackFrame {
   // Preserve bundle locations for source maps, excluding query strings and local paths.
-  const filename = frame.filename?.split(/[?#]/)[0].split('/').pop();
+  const filename = typeof frame.filename === 'string'
+    ? frame.filename.split(/[?#]/)[0].split('/').pop() : undefined;
   return {
-    filename: filename && /^[A-Za-z0-9_.-]+$/.test(filename) ? filename : undefined,
-    lineno: frame.lineno,
-    colno: frame.colno,
-    in_app: frame.in_app,
+    filename: filename && bundles.has(filename) ? filename : undefined,
+    lineno: Number.isSafeInteger(frame.lineno) ? frame.lineno : undefined,
+    colno: Number.isSafeInteger(frame.colno) ? frame.colno : undefined,
+    in_app: typeof frame.in_app === 'boolean' ? frame.in_app : undefined,
   };
 }
 

@@ -196,14 +196,13 @@ module.exports = async function handler(request, response) {
         text: `New SayCopy contact\n\nFrom: ${name}\nReply to: ${email}\nTopic: ${topic}\n\n${message}`,
       }),
     });
-  } catch (error) {
-    console.error("Resend could not be reached for a SayCopy contact message:", error);
+  } catch {
+    console.error("SayCopy contact delivery failed: transport error.");
     return sendJson(response, 502, { error: "We could not send your message. Please try again." });
   }
 
   if (!resendResponse.ok) {
-    const resendError = await resendResponse.text();
-    console.error("Resend rejected a SayCopy contact message:", resendResponse.status, resendError);
+    console.error("SayCopy contact delivery failed: provider rejection.");
     return sendJson(response, 502, { error: "We could not send your message. Please try again." });
   }
 
