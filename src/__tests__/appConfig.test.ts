@@ -25,6 +25,7 @@ const appConfig = require('../../app.json') as {
             readonly enableBackgroundPlayback?: boolean;
             readonly enableBackgroundRecording?: boolean;
             readonly faceIDPermission?: boolean;
+            readonly ios?: { readonly enableSceneSupport?: boolean };
             readonly microphonePermission?: string;
             readonly recordAudioAndroid?: boolean;
           },
@@ -39,7 +40,9 @@ const easConfig = require('../../eas.json') as {
         readonly buildType?: string;
       };
       readonly distribution?: string;
+      readonly ios?: { readonly image?: string };
     };
+    readonly production?: { readonly ios?: { readonly image?: string } };
   };
 };
 
@@ -104,5 +107,14 @@ describe('Expo app config', () => {
         },
       }),
     );
+  });
+
+  it('pairs the Xcode 27 store images with scene support, without which iOS 27 launches crash', () => {
+    expect(easConfig.build.preview?.ios?.image).toBe('macos-tahoe-26.6-xcode-27.2');
+    expect(easConfig.build.production?.ios?.image).toBe('macos-tahoe-26.6-xcode-27.2');
+    expect(appConfig.expo.plugins).toContainEqual([
+      'expo-build-properties',
+      { ios: { enableSceneSupport: true } },
+    ]);
   });
 });

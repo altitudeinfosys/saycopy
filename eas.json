@@ -19,6 +19,7 @@
         "buildType": "apk"
       },
       "ios": {
+        "image": "macos-tahoe-26.6-xcode-27.2",
         "simulator": false,
         "resourceClass": "m-medium"
       },
@@ -29,6 +30,9 @@
     },
     "production": {
       "autoIncrement": true,
+      "ios": {
+        "image": "macos-tahoe-26.6-xcode-27.2"
+      },
       "environment": "production",
       "env": {
         "EXPO_PUBLIC_APP_ENVIRONMENT": "production"
